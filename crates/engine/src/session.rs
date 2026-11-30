@@ -1396,6 +1396,9 @@ pub struct Session {
     drawn_checked: HashSet<Id>,
     /// How many times [`Session::read_at`] was told something: the age of what it keeps.
     read_count: u64,
+    /// The desktop's attachment-picture preference, mirrored before commands.
+    /// Transient: mailbox content and persisted settings are unchanged.
+    pub attachment_pictures: bool,
     /// The word index of the mailbox file, while [`Session::index_words`] is on and the mailbox
     /// is kept in a file ([`crate::words`]).
     #[cfg(not(target_arch = "wasm32"))]
@@ -1611,6 +1614,7 @@ impl Session {
             dav_seen: Default::default(),
             dav_generation: Default::default(),
             read_at: HashMap::new(),
+            attachment_pictures: true,
             drawn_checked: HashSet::new(),
             read_count: 0,
             #[cfg(not(target_arch = "wasm32"))]

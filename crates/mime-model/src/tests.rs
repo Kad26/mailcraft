@@ -16,7 +16,15 @@ fn a(name: &str, email: &str) -> Address {
 }
 
 fn file(name: &str, mime: &str, data: &[u8]) -> Attachment {
-    Attachment { name: name.into(), mime: mime.into(), content_id: String::new(), inline: false, data: Arc::new(data.to_vec()), kept: None }
+    Attachment {
+        body_preview: false,
+        name: name.into(),
+        mime: mime.into(),
+        content_id: String::new(),
+        inline: false,
+        data: Arc::new(data.to_vec()),
+        kept: None,
+    }
 }
 
 fn picture(name: &str, mime: &str, content_id: &str, data: &[u8]) -> Attachment {
@@ -205,14 +213,25 @@ fn an_inline_image_round_trips() {
     // Without HTML, explicitly inline pictures become part of the reading body.
     m.body.html = None;
     let back = parse(&write(&m, &WriteOptions::default()));
-    assert_eq!(back.attachments, m.attachments, "attachment bytes, ids, flags and order survive");
+    let mut expected = m.attachments.clone();
+    for part in &mut expected {
+        part.body_preview = part.inline;
+    }
+    assert_eq!(back.attachments, expected, "bytes, ids, inline flags and order survive; MIME-order pictures retain their file controls");
+    assert_eq!(back.listed_attachments().count(), 3);
     assert_eq!(back.body.text, m.body.text);
     let html = back.body.html.as_deref().unwrap();
     assert!(html.contains("cid:logo@example.org") && html.contains("cid:second@example.org"));
     assert_eq!(mailcraft_html::images(&mailcraft_html::parse(html)).len(), 2);
     assert!(html.find("Ada").unwrap() < html.find("cid:logo@example.org").unwrap());
     assert!(html.find("cid:logo@example.org").unwrap() < html.find("cid:second@example.org").unwrap());
-    round_trip(&back);
+    // Writing this parsed message now sends actual HTML references. Local MIME-order
+    // provenance belongs to the mailbox, not the Internet message format.
+    let mut exported = back.clone();
+    for part in &mut exported.attachments {
+        part.body_preview = false;
+    }
+    round_trip(&exported);
 }
 
 #[test]
@@ -511,6 +530,7 @@ fn attachment() -> impl Strategy<Value = Attachment> {
         mime: mime.to_string(),
         content_id,
         inline,
+        body_preview: false,
         data: Arc::new(data),
         kept: None,
     })

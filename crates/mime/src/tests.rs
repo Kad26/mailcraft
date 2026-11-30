@@ -14,7 +14,7 @@ fn a(name: &str, email: &str) -> Address {
 }
 
 fn file(name: &str, mime: &str, data: &[u8]) -> Attachment {
-    Attachment { name: name.into(), mime: mime.into(), content_id: String::new(), inline: false, data: Arc::new(data.to_vec()) }
+    Attachment { body_preview: false, name: name.into(), mime: mime.into(), content_id: String::new(), inline: false, data: Arc::new(data.to_vec()) }
 }
 
 fn picture(name: &str, mime: &str, content_id: &str, data: &[u8]) -> Attachment {
@@ -204,7 +204,13 @@ fn an_inline_image_round_trips() {
     assert_eq!(back.body.text, m.body.text);
     let html = back.body.html.as_deref().unwrap();
     assert!(html.contains("cid:logo@example.org") && html.contains("cid:second@example.org"));
-    round_trip(&back);
+    // Writing this parsed message now sends actual HTML references. Local MIME-order
+    // provenance belongs to the mailbox, not the Internet message format.
+    let mut exported = back.clone();
+    for part in &mut exported.attachments {
+        part.body_preview = false;
+    }
+    round_trip(&exported);
 }
 
 #[test]
@@ -485,6 +491,7 @@ fn attachment() -> impl Strategy<Value = Attachment> {
         mime: mime.to_string(),
         content_id,
         inline,
+        body_preview: false,
         data: Arc::new(data),
     })
 }

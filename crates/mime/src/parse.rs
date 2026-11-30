@@ -327,6 +327,7 @@ impl Walk {
             })
             .collect();
         let mut combined = String::new();
+        let mut previews = Vec::new();
         let mut cursor = 0;
         for (at, index, _) in &self.body.mixed_pictures {
             let Some(before) = html.get(cursor..*at) else { continue };
@@ -335,11 +336,17 @@ impl Walk {
             let Some(part) = self.attachments.get(*index) else { continue };
             let identity = exact.get(part.content_id.as_str()).copied().unwrap_or(*index);
             if shown.insert(identity) {
+                previews.push(*index);
                 let source = format!("cid:{}", part.content_id);
                 combined.push_str(&format!("<img src=\"{}\" alt=\"{}\">", mailcraft_html::escape(&source), mailcraft_html::escape(&part.name)));
             }
         }
         combined.push_str(html.get(cursor..).unwrap_or_default());
+        for index in previews {
+            if let Some(part) = self.attachments.get_mut(index) {
+                part.body_preview = true;
+            }
+        }
         self.body.html = Some(combined);
     }
 
@@ -443,7 +450,7 @@ impl Walk {
             self.opaque = self.opaque.saturating_add(1);
             self.opaque_bytes = self.opaque_bytes.saturating_add(content.len());
         }
-        self.attachments.push(Attachment { name, mime, content_id, inline, data });
+        self.attachments.push(Attachment { name, mime, content_id, inline, data, body_preview: false });
         if let Some(content) = signed {
             let (inner_headers, inner_body) = header::split(&content, false);
             self.part(&inner_headers, inner_body, depth.saturating_add(1), parent);
@@ -469,7 +476,14 @@ impl Walk {
             // Carried, it could clash with a part of the message's own (a `cid:` picture goes to
             // the first attachment with its id, and the stream's files stand before what follows
             // it), so the stream could put its file in the place of the message's picture.
-            self.attachments.push(Attachment { name, mime, content_id: String::new(), inline: false, data: Arc::new(file.data) });
+            self.attachments.push(Attachment {
+                body_preview: false,
+                name,
+                mime,
+                content_id: String::new(),
+                inline: false,
+                data: Arc::new(file.data),
+            });
         }
         if self.tnef_text.is_none() {
             self.tnef_text = found.body.map(|t| charset::unix_lines(&t));
