@@ -585,7 +585,10 @@ impl Walk {
     fn add_text(&mut self, text: String, parent: Parent) {
         match &mut self.body.text {
             None => {
-                if (parent == Parent::Mixed || (parent == Parent::Related && !self.body.source_html))
+                // A first plain version does not extend sender HTML, including one
+                // nested in a related resource. Only synthesized picture HTML needs it.
+                if matches!(parent, Parent::Mixed | Parent::Related)
+                    && !self.body.source_html
                     && let Some(html) = &mut self.body.html
                 {
                     html.push_str(&mailcraft_html::from_text(&text));

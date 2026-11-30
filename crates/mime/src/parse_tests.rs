@@ -849,3 +849,33 @@ fn a_byte_order_mark_and_raw_8bit_text() {
     assert_eq!(parse(b"Subject: x\n\ncaf\xE9 \x80").body.text, "café €");
     assert_eq!(parse(b"Content-Type: text/plain; charset=x-unknown\n\ncaf\xE9").body.text, "caf\u{fffd}");
 }
+
+#[test]
+fn first_plain_text_in_a_nested_related_resource_does_not_extend_source_html() {
+    let m = parse(&eml(&[
+        "Content-Type: multipart/related; boundary=r",
+        "",
+        "--r",
+        "Content-Type: text/html",
+        "",
+        "<p>Selected root</p>",
+        "--r",
+        "Content-Type: multipart/mixed; boundary=m",
+        "",
+        "--m",
+        "Content-Type: text/plain",
+        "",
+        "Resource text",
+        "--m",
+        "Content-Type: application/octet-stream",
+        "Content-Disposition: attachment; filename=resource.bin",
+        "",
+        "kept",
+        "--m--",
+        "--r--",
+    ]));
+    assert_eq!(m.body.html.as_deref(), Some("<p>Selected root</p>"));
+    assert_eq!(m.body.text, "Resource text");
+    assert_eq!(m.attachments.len(), 1);
+    assert_eq!(m.attachments[0].data.as_slice(), b"kept");
+}
