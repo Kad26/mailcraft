@@ -376,3 +376,14 @@ Generated-in-code art is original and has no file to list: the UI icon set (`cra
 | `apps/mailcraft-android/app/src/test/snapshots/images/work.mailcraft.android_DarkRecolourScreenshotTest_darkBody_recolour_dark_body_dark.png` | MailCraft contributors | Drawn by Paparazzi (`cargo xtask mobile`, `recordPaparazziDebug`) from the app's own screens with invented example.org mail | MIT OR Apache-2.0 | Golden screenshot of the Android reading view's dark recolouring (MR8) |
 | `apps/mailcraft-android/app/src/test/snapshots/images/work.mailcraft.android_DarkRecolourScreenshotTest_darkBody_recolour_dark_body_light.png` | MailCraft contributors | Drawn by Paparazzi (`cargo xtask mobile`, `recordPaparazziDebug`) from the app's own screens with invented example.org mail | MIT OR Apache-2.0 | Golden screenshot of the Android reading view's dark recolouring (MR8) |
 | `apps/mailcraft-android/app/src/test/snapshots/images/work.mailcraft.android_DarkRecolourScreenshotTest_ownDarkDesign_recolour_own_dark_design_dark.png` | MailCraft contributors | Drawn by Paparazzi (`cargo xtask mobile`, `recordPaparazziDebug`) from the app's own screens with invented example.org mail | MIT OR Apache-2.0 | Golden screenshot of the Android reading view's dark recolouring (MR8) |
+
+## PR #2028 review screenshots
+
+| File | Author | Source | Licence |
+|---|---|---|---|
+| review-artifacts/2028/20261130/short-light.png | MailCraft contributors; screenshot by Kad26 | Original MailCraft UI, synthetic message, source 031f9ea954baff64e8cdf3ab49d6e73100729a96 | MIT OR Apache-2.0 |
+| review-artifacts/2028/20261130/short-dark.png | MailCraft contributors; screenshot by Kad26 | Original MailCraft UI, synthetic message, source 031f9ea954baff64e8cdf3ab49d6e73100729a96 | MIT OR Apache-2.0 |
+| review-artifacts/2028/20261130/narrow-long-light.png | MailCraft contributors; screenshot by Kad26 | Original MailCraft UI, synthetic message, source 031f9ea954baff64e8cdf3ab49d6e73100729a96 | MIT OR Apache-2.0 |
+| review-artifacts/2028/20261130/narrow-long-dark.png | MailCraft contributors; screenshot by Kad26 | Original MailCraft UI, synthetic message, source 031f9ea954baff64e8cdf3ab49d6e73100729a96 | MIT OR Apache-2.0 |
+| review-artifacts/2028/20261130/over-512-light.png | MailCraft contributors; screenshot by Kad26 | Original MailCraft UI, synthetic message, source 031f9ea954baff64e8cdf3ab49d6e73100729a96 | MIT OR Apache-2.0 |
+| review-artifacts/2028/20261130/over-512-dark.png | MailCraft contributors; screenshot by Kad26 | Original MailCraft UI, synthetic message, source 031f9ea954baff64e8cdf3ab49d6e73100729a96 | MIT OR Apache-2.0 |
