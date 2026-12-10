@@ -7884,6 +7884,11 @@ msgstr ""
 msgid "Keep account"
 msgstr ""
 
+#. interface
+#: crates/ui-egui/src/backstage.rs
+msgid "Keep calendar reminders until dismissed"
+msgstr ""
+
 #. android
 #: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/AboutPages.kt
 msgid "Keep data"
@@ -7977,6 +7982,11 @@ msgstr ""
 #. what a command says
 #: crates/model/src/sync/progress.rs
 msgid "Keeping a copy of what was sent"
+msgstr ""
+
+#. interface
+#: crates/ui-egui/src/backstage.rs
+msgid "Keeps up to 400 calendar reminders until MailCraft quits. New reminders still appear when this limit is reached."
 msgstr ""
 
 #. interface

@@ -1055,6 +1055,9 @@ pub struct Prefs {
     pub read_delay: u32,
     /// Reminder a new appointment gets, in minutes before it starts.
     pub default_reminder: Option<u32>,
+    /// Keep a raised calendar reminder in the desktop window until dismissed.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub keep_calendar_reminders: bool,
     /// Put the original message under a reply.
     pub quote_on_reply: bool,
     /// Typing `* `, `- `, `1. ` or `1) ` at the start of a paragraph of an HTML message starts a
@@ -1168,6 +1171,7 @@ impl Default for Prefs {
             after_removal: AfterRemoval::Below,
             read_delay: 0,
             default_reminder: Some(15),
+            keep_calendar_reminders: false,
             quote_on_reply: true,
             auto_lists: true,
             auto_capitalize: true,

@@ -9053,6 +9053,11 @@ msgstr "Gardez ici à jour un calendrier du web : son adresse se termine par .ic
 msgid "Keep account"
 msgstr "Conserver le compte"
 
+#. interface
+#: crates/ui-egui/src/backstage.rs
+msgid "Keep calendar reminders until dismissed"
+msgstr ""
+
 #. android
 #: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/AboutPages.kt
 #, fuzzy
@@ -9166,6 +9171,11 @@ msgstr "Conserver {address}"
 #, fuzzy
 msgid "Keeping a copy of what was sent"
 msgstr "Conservation d'une copie de ce qui a été envoyé"
+
+#. interface
+#: crates/ui-egui/src/backstage.rs
+msgid "Keeps up to 400 calendar reminders until MailCraft quits. New reminders still appear when this limit is reached."
+msgstr ""
 
 #. interface
 #: crates/ui-egui/src/security.rs

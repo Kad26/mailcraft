@@ -885,6 +885,36 @@ pub fn upcoming_reminders(s: &Session, now: mailcraft_time::Timestamp, limit: us
     found
 }
 
+/// The current details of an already-raised occurrence, even after it passes the usual
+/// one-day window. Forgotten, cancelled and rescheduled occurrences stop being shown.
+pub fn retained_reminder(s: &Session, raised: &Reminder) -> Option<Reminder> {
+    let event = s.mailbox.event(raised.event)?;
+    if event.cancelled
+        || event.reminder_minutes.is_none()
+        || s.mailbox.calendar(event.calendar).is_some_and(|c| !super::remote::is_own_calendar(&s.mailbox, c))
+    {
+        return None;
+    }
+    let here = super::remote::offset_of(s);
+    let occurrence = event
+        .occurrences_in(raised.start.date, raised.start.date.add_days(1), &here)
+        .into_iter()
+        .find(|occurrence| occurrence.start == raised.start)?;
+    let now = s.local_now();
+    let instant = |wall| mailcraft_model::zoned::instant_at(wall, &here);
+    let minutes =
+        if event.all_day { now.minutes_until(occurrence.start) } else { instant(occurrence.start).saturating_sub(instant(now)).div_euclid(60) };
+    Some(Reminder {
+        event: event.id,
+        start: occurrence.start,
+        end: occurrence.end,
+        all_day: event.all_day,
+        title: event.title.clone(),
+        location: event.location.clone(),
+        minutes,
+    })
+}
+
 fn reminders(s: &mut Session, _: &Value) -> CmdResult {
     let items: Vec<Value> = due_reminders(s, s.local_now())
         .into_iter()

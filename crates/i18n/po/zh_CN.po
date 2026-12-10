@@ -9484,6 +9484,11 @@ msgstr "在此保持来自网络的日历为最新：其地址以 .ics 结尾或
 msgid "Keep account"
 msgstr "保留账户"
 
+#. interface
+#: crates/ui-egui/src/backstage.rs
+msgid "Keep calendar reminders until dismissed"
+msgstr ""
+
 #. android
 #: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/AboutPages.kt
 #, fuzzy
@@ -9597,6 +9602,11 @@ msgstr "保留 {address}"
 #, fuzzy
 msgid "Keeping a copy of what was sent"
 msgstr "保留发送内容的副本"
+
+#. interface
+#: crates/ui-egui/src/backstage.rs
+msgid "Keeps up to 400 calendar reminders until MailCraft quits. New reminders still appear when this limit is reached."
+msgstr ""
 
 #. interface
 #: crates/ui-egui/src/security.rs

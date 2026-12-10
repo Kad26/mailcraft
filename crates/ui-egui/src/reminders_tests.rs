@@ -263,3 +263,142 @@ fn local_invitations_sharing_a_uid_are_dismissed_one_by_one() {
     let left: Vec<u64> = app.reminders.showing.iter().map(|r| r.event).collect();
     assert_eq!(left, vec![ids[1]], "one invitation's dismissal took the other's too");
 }
+
+#[test]
+fn overdue_calendar_reminders_stay_until_dismissed_only_when_enabled() {
+    for keep in [false, true] {
+        let mut app = app();
+        let event = invitation("raised", "");
+        let start = event.start.iso();
+        let id = only(&mut app, vec![event.clone()])[0];
+        let saved = app.execute("file.options", json!({"keepCalendarReminders": keep})).unwrap();
+        assert_eq!(saved.get("keepCalendarReminders").and_then(serde_json::Value::as_bool).unwrap_or_default(), keep);
+        refresh(&mut app);
+        assert_eq!(app.reminders.showing.len(), 1);
+        app.session.clock.now = Some(NOW + 2 * 86_400);
+        let never_raised = app.session.mailbox.add_event(event).unwrap();
+        refresh(&mut app);
+        assert!(!app.reminders.showing.iter().any(|r| r.event == never_raised));
+        assert_eq!(app.reminders.showing.len(), usize::from(keep));
+        if keep {
+            assert_eq!(app.reminders.showing[0].event, id);
+            assert!(app.reminders.showing[0].minutes < -1_440);
+            assert_eq!(dismiss(&mut app, Some((id, &start))), 1);
+            assert!(app.reminders.raised.is_empty());
+            assert!(app.reminders.showing.is_empty());
+        }
+    }
+}
+
+#[test]
+fn a_snoozed_calendar_reminder_can_return_after_the_usual_window() {
+    let mut app = app();
+    app.session.prefs.keep_calendar_reminders = true;
+    let event = invitation("snoozed", "");
+    let start = event.start.iso();
+    let id = only(&mut app, vec![event])[0];
+    refresh(&mut app);
+    assert_eq!(snooze(&mut app, Some((id, &start)), 2 * 1_440), 1);
+    assert!(app.reminders.showing.is_empty());
+    assert_eq!(app.reminders.raised.len(), 1);
+    app.session.clock.now = Some(NOW + 2 * 86_400);
+    // Expire the same snooze on the UI's clock without waiting two days.
+    let key = key(&app, id, &start);
+    app.reminders.snoozed.insert(key, now_ms() - 1.0);
+    refresh(&mut app);
+    assert_eq!(app.reminders.showing.len(), 1);
+    assert_eq!(app.reminders.showing[0].event, id);
+    app.session.mailbox.event_mut(id).unwrap().reminder_minutes = None;
+    refresh(&mut app);
+    assert!(app.reminders.raised.is_empty());
+    assert!(app.reminders.showing.is_empty());
+}
+
+#[test]
+fn dismissing_a_retained_occurrence_leaves_the_next_occurrence() {
+    let mut app = app();
+    app.session.prefs.keep_calendar_reminders = true;
+    only(&mut app, Vec::new());
+    let id = app
+        .execute(
+            "calendar.new",
+            json!({
+                "title": "Weekly check",
+                "start": "2026-10-14T16:00",
+                "end": "2026-10-14T16:30",
+                "recurrence": {"freq": "weekly"},
+                "reminder": 15
+            }),
+        )
+        .unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    refresh(&mut app);
+    let first = app.reminders.showing[0].start.iso();
+    app.session.clock.now = Some(NOW + 7 * 86_400);
+    refresh(&mut app);
+    assert_eq!(app.reminders.showing.len(), 2);
+    assert_eq!(dismiss(&mut app, Some((id, &first))), 1);
+    assert_eq!(app.reminders.showing.len(), 1);
+    assert_eq!(app.reminders.showing[0].event, id);
+    assert_ne!(app.reminders.showing[0].start.iso(), first);
+}
+
+#[test]
+fn the_calendar_reminder_preference_is_optional_in_saved_settings() {
+    let old: crate::UiState = serde_json::from_value(json!({"options": {}})).unwrap();
+    assert!(!old.options.keep_calendar_reminders);
+    let mut app = app();
+    app.execute("file.options", json!({"keepCalendarReminders": true})).unwrap();
+    let saved: crate::UiState = serde_json::from_value(serde_json::to_value(app.prefs()).unwrap()).unwrap();
+    assert!(saved.options.keep_calendar_reminders);
+}
+
+#[test]
+fn a_new_reminder_is_shown_even_when_the_retained_list_is_full() {
+    let mut app = app();
+    app.session.prefs.keep_calendar_reminders = true;
+    only(&mut app, Vec::new());
+    let mut now = NOW;
+    for _ in 0..4 {
+        app.session.clock.now = Some(now);
+        let mut event = invitation("filling the retained list", "");
+        event.start = mailcraft_time::DateTime::from_timestamp(now, 0);
+        event.end = event.start.add_minutes(30);
+        for _ in 0..100 {
+            let _ = app.session.mailbox.add_event(event.clone()).unwrap();
+        }
+        refresh(&mut app);
+        now += 2 * 86_400;
+    }
+    assert_eq!(app.reminders.raised.len(), MAX_RAISED);
+    app.session.clock.now = Some(now);
+    let mut event = invitation("new while full", "");
+    event.start = mailcraft_time::DateTime::from_timestamp(now, 0);
+    event.end = event.start.add_minutes(30);
+    let id = app.session.mailbox.add_event(event).unwrap();
+    refresh(&mut app);
+    assert_eq!(app.reminders.raised.len(), MAX_RAISED);
+    assert_eq!(app.reminders.showing.len(), MAX_RAISED + 1);
+    assert!(app.reminders.showing.iter().any(|r| r.event == id));
+    assert_eq!(dismiss(&mut app, None), MAX_RAISED + 1);
+    refresh(&mut app);
+    assert!(app.reminders.showing.is_empty());
+    assert!(app.reminders.raised.is_empty());
+}
+
+#[test]
+fn replacing_a_mailbox_forgets_its_retained_occurrences() {
+    let mut app = app();
+    app.session.prefs.keep_calendar_reminders = true;
+    let id = only(&mut app, vec![invitation("same id in another mailbox", "")])[0];
+    refresh(&mut app);
+    assert!(app.reminders.showing.iter().any(|r| r.event == id));
+    app.session.clock.now = Some(NOW + 2 * 86_400);
+    refresh(&mut app);
+    assert!(app.reminders.showing.iter().any(|r| r.event == id));
+    app.session.replace_mailbox(app.session.mailbox.clone(), None);
+    refresh(&mut app);
+    assert!(app.reminders.raised.is_empty());
+    assert!(app.reminders.showing.is_empty());
+}

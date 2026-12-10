@@ -9509,6 +9509,11 @@ msgstr "ინტერნეტის კალენდრის აქ გა
 msgid "Keep account"
 msgstr "ანგარიშის დატოვება"
 
+#. interface
+#: crates/ui-egui/src/backstage.rs
+msgid "Keep calendar reminders until dismissed"
+msgstr ""
+
 #. android
 #: apps/mailcraft-android/app/src/main/kotlin/work/mailcraft/android/AboutPages.kt
 #, fuzzy
@@ -9622,6 +9627,11 @@ msgstr "შენარჩუნება: {address}"
 #, fuzzy
 msgid "Keeping a copy of what was sent"
 msgstr "გაგზავნილის ასლის შენახვა"
+
+#. interface
+#: crates/ui-egui/src/backstage.rs
+msgid "Keeps up to 400 calendar reminders until MailCraft quits. New reminders still appear when this limit is reached."
+msgstr ""
 
 #. interface
 #: crates/ui-egui/src/security.rs

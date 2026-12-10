@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use egui::{Align2, RichText, Sense, vec2};
-use mailcraft_engine::cmd::view::{Reminder, due_reminders};
+use mailcraft_engine::cmd::view::{Reminder, due_reminders, retained_reminder};
 use serde_json::json;
 
 use crate::theme::{Tokens, regular, semibold};
@@ -25,11 +25,17 @@ use crate::{MailApp, icons, now_ms};
 const LOOK_EVERY: f64 = 15_000.0;
 /// How many dismissals are remembered; older ones are for events long past.
 const REMEMBERED: usize = 400;
+/// How many raised calendar reminders the window can keep pending, including snoozed ones.
+const MAX_RAISED: usize = 400;
 
 #[derive(Default)]
 pub struct State {
     /// What is due and neither dismissed nor put off, soonest first.
     pub(crate) showing: Vec<Reminder>,
+    /// Occurrences already raised in this run when the owner chose to retain them.
+    raised: Vec<Reminder>,
+    opening: u64,
+    looked_keep: bool,
     /// The follow-up reminders of messages that are showing (#948): raised by
     /// `mail.settleReminders`, not dismissed, not put off (kept in the mailbox file, so that a
     /// Snooze survives a restart).
@@ -158,11 +164,14 @@ pub(crate) fn when(minutes: i64) -> String {
 pub fn tick(app: &mut MailApp, ctx: &egui::Context) {
     let now = now_ms();
     let rev = app.session.rev();
-    if now - app.reminders.looked < LOOK_EVERY && rev == app.reminders.looked_rev && app.reminders.looked != 0.0 {
+    let keep = app.session.prefs.keep_calendar_reminders;
+    if now - app.reminders.looked < LOOK_EVERY && rev == app.reminders.looked_rev && keep == app.reminders.looked_keep && app.reminders.looked != 0.0
+    {
         return;
     }
     app.reminders.looked = now;
     app.reminders.looked_rev = rev;
+    app.reminders.looked_keep = keep;
     refresh(app);
     let mut fresh = Vec::new();
     for r in &app.reminders.showing {
@@ -186,17 +195,40 @@ pub fn tick(app: &mut MailApp, ctx: &egui::Context) {
 fn refresh(app: &mut MailApp) {
     let now = now_ms();
     app.reminders.snoozed.retain(|_, until| *until > now);
-    let due = due_reminders(&app.session, app.session.local_now());
-    app.reminders.showing = due
+    let opening = app.session.openings();
+    if app.reminders.opening != opening {
+        app.reminders.opening = opening;
+        app.reminders.raised.clear();
+    }
+    let keep = app.session.prefs.keep_calendar_reminders;
+    if !keep {
+        app.reminders.raised.clear();
+    }
+    let dismissed = |r: &Reminder| app.ui.dismissed_reminders.contains(&key_of(app, r)) || app.ui.dismissed_reminders.contains(&old_key(r));
+    let due = due_reminders(&app.session, app.session.local_now()).into_iter().filter(|r| !dismissed(r));
+    let candidates: Vec<Reminder> = if keep {
+        let mut raised: Vec<Reminder> =
+            app.reminders.raised.iter().filter_map(|r| retained_reminder(&app.session, r)).filter(|r| !dismissed(r)).collect();
+        let mut keys: HashSet<_> = raised.iter().map(|r| key_of(app, r)).collect();
+        // When the list is full, new reminders are still shown within the usual time window.
+        let mut current = Vec::new();
+        for r in due.filter(|r| keys.insert(key_of(app, r))) {
+            if raised.len() < MAX_RAISED {
+                raised.push(r);
+            } else {
+                current.push(r);
+            }
+        }
+        current.extend(raised.iter().cloned());
+        current.sort_by_key(|r| (r.start, r.event));
+        app.reminders.raised = raised;
+        current
+    } else {
+        due.collect()
+    };
+    app.reminders.showing = candidates
         .into_iter()
-        .filter(|r| {
-            let key = key_of(app, r);
-            let old = old_key(r);
-            !app.ui.dismissed_reminders.contains(&key)
-                && !app.ui.dismissed_reminders.contains(&old)
-                && !app.reminders.snoozed.contains_key(&key)
-                && !app.reminders.snoozed.contains_key(&old)
-        })
+        .filter(|r| !app.reminders.snoozed.contains_key(&key_of(app, r)) && !app.reminders.snoozed.contains_key(&old_key(r)))
         .collect();
     app.reminders.mail = mail_rows(app);
 }
@@ -256,9 +288,11 @@ pub fn dismiss(app: &mut MailApp, one: Option<(u64, &str)>) -> usize {
             let _ = app.execute("mail.dismissReminder", json!({"ids": ids}));
         }
     }
+    // Give refresh every dismissal before trimming the history. Dismiss All may include a
+    // full retained list as well as today's reminders that did not fit in it.
+    refresh(app);
     let extra = app.ui.dismissed_reminders.len().saturating_sub(REMEMBERED);
     app.ui.dismissed_reminders.drain(..extra);
-    refresh(app);
     if !anything(app) {
         app.reminders.asked_for = false;
     }
