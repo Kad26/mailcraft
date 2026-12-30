@@ -20,6 +20,8 @@ const MAX_COMMAND: usize = 510;
 const MAX_ADDRESS: usize = 320;
 /// Most recipients one message may have.
 const MAX_RECIPIENTS: usize = 10_000;
+/// The longest Message-ID taken from a server's reply ([`Smtp::queued_as`]): RFC 5322's line.
+const MAX_QUEUED_ID: usize = 998;
 
 /// An SMTP session on a stream.
 pub struct Smtp<S> {
@@ -31,6 +33,12 @@ pub struct Smtp<S> {
     sasl_failure: Option<SaslFailure>,
     /// The code of the reply that refused the last [`send`](Smtp::send), if one did.
     refusal: Option<u16>,
+    /// The last [`send`](Smtp::send) got as far as writing the message after `DATA`: from then on
+    /// the server may have it, whatever comes back (or doesn't).
+    handed_over: bool,
+    /// The Message-ID the server said it gave the message the last [`send`](Smtp::send) handed it
+    /// ([`Smtp::queued_as`]).
+    queued_as: Option<String>,
 }
 
 /// What the server offered in its answer to EHLO.
@@ -84,7 +92,15 @@ impl<S: Read + Write> Smtp<S> {
 
     /// Continue on a stream that already greeted (after the caller wrapped it in TLS).
     pub fn resume(stream: S) -> Self {
-        Smtp { wire: Wire::new(stream), ext: Extensions::default(), secrets: Secrets::default(), sasl_failure: None, refusal: None }
+        Smtp {
+            wire: Wire::new(stream),
+            ext: Extensions::default(),
+            secrets: Secrets::default(),
+            sasl_failure: None,
+            refusal: None,
+            handed_over: false,
+            queued_as: None,
+        }
     }
 
     /// What the last [`hello`](Self::hello) learned.
@@ -100,6 +116,7 @@ impl<S: Read + Write> Smtp<S> {
 
     /// EHLO (falling back to HELO); remembers and returns what the server offers.
     pub fn hello(&mut self, client_name: &str) -> Result<Extensions, ProtoError> {
+        self.refusal = None;
         // A name that could break the command line is not sent.
         let name = if is_word(client_name) { client_name } else { "localhost" };
         let reply = self.command(&format!("EHLO {name}"))?;
@@ -108,11 +125,13 @@ impl<S: Read + Write> Smtp<S> {
             return Ok(self.ext.clone());
         }
         if reply.class() != 5 {
+            self.refusal = Some(reply.code);
             return Err(self.refused(&reply));
         }
         // A server from before 1995 (or one hiding its extensions).
         let reply = self.command(&format!("HELO {name}"))?;
         if reply.code != 250 {
+            self.refusal = Some(reply.code);
             return Err(self.refused(&reply));
         }
         self.ext = Extensions::default();
@@ -256,6 +275,8 @@ impl<S: Read + Write> Smtp<S> {
     /// still takes the message, and the return is false.
     pub fn send_with(&mut self, from: &str, recipients: &[&str], message: &[u8], delivery_receipt: bool) -> Result<bool, ProtoError> {
         self.refusal = None;
+        self.handed_over = false;
+        self.queued_as = None;
         // Nothing is sent unless every address is safe to put on a command line.
         if !from.is_empty() && !is_address(from) {
             return Err(bad_address(from));
@@ -314,22 +335,50 @@ impl<S: Read + Write> Smtp<S> {
             return Err(self.give_up(refused));
         }
         log::trace!("C: ({size} bytes)");
+        self.handed_over = true;
         self.wire.write(&data)?;
         self.wire.flush()?;
         let reply = self.reply()?;
         if reply.class() != 2 {
-            self.refusal = Some(reply.code);
+            // Only a 4xx or a 5xx refuses it. Another answer (a 1xx, a 3xx, a 6xx) leaves it unknown
+            // whether the server took it, so `may_have_gone` stays true and it isn't sent again.
+            if matches!(reply.class(), 4 | 5) {
+                self.refusal = Some(reply.code);
+            }
             return Err(self.refused(&reply));
         }
+        self.queued_as = queued_id(&reply);
         Ok(asked)
     }
 
-    /// Whether the server refused the last [`send`](Self::send) for good: a 5xx reply to MAIL,
-    /// RCPT, DATA or the message itself (RFC 5321 §4.2.1), which the same message sent again
+    /// Whether the server refused the last [`hello`](Self::hello) or [`send`](Self::send) for good:
+    /// a 5xx reply to the greeting, MAIL, RCPT, DATA or the message itself (RFC 5321 §4.2.1), which the same message sent again
     /// gets again. Not a 4xx (try again later), nor a 530 (RFC 4954 §6: a sign-in is wanted,
     /// the account's to put right, not the message's), nor a send cut off without a refusal.
     pub fn refused_for_good(&self) -> bool {
         self.refusal.is_some_and(|code| code / 100 == 5 && code != 530)
+    }
+
+    /// Whether the last [`send`](Self::send) handed the message over (began writing it after the
+    /// server's 354) and no reply refused it: an error from then on leaves it unknown whether the
+    /// server took it. Before that, nothing of the message reached the server.
+    pub fn may_have_gone(&self) -> bool {
+        self.handed_over && self.refusal.is_none()
+    }
+
+    /// The Message-ID the server gave the message the last [`send`](Self::send) handed it, when its
+    /// reply named one: Microsoft's servers write one of their own in place of the message's
+    /// (keeping the first in `X-Microsoft-Original-Message-ID`) and say it as they take it
+    /// (`250 2.0.0 OK <id> [Hostname=…]`). Without the angle brackets; `None` when the reply named
+    /// none, or one that isn't plainly a Message-ID.
+    pub fn queued_as(&self) -> Option<&str> {
+        self.queued_as.as_deref()
+    }
+
+    /// Forget what [`queued_as`](Self::queued_as) answers, before what may send nothing: the
+    /// message before keeps its Message-ID to itself.
+    pub fn forget_queued_as(&mut self) {
+        self.queued_as = None;
     }
 
     /// QUIT. A server that hangs up without answering has quit all the same.
@@ -458,6 +507,18 @@ fn is_address(s: &str) -> bool {
 
 fn bad_address(address: &str) -> ProtoError {
     ProtoError::Protocol(said!("\"{address}\" can't be used as an address", address = tidy(address)))
+}
+
+/// The Message-ID a reply to the message names (`250 2.0.0 OK <id> [Hostname=…]`): the first word
+/// that is wholly `<…@…>`, of visible ASCII, at most [`MAX_QUEUED_ID`] long. A reply is the
+/// server's to write: anything else names none.
+fn queued_id(reply: &Reply) -> Option<String> {
+    reply.lines.iter().flat_map(|line| line.split_ascii_whitespace()).find_map(|word| {
+        let id = word.strip_prefix('<')?.strip_suffix('>')?;
+        let (local, domain) = id.split_once('@')?;
+        let plain = id.len() <= MAX_QUEUED_ID && id.bytes().all(|b| b.is_ascii_graphic() && !matches!(b, b'<' | b'>'));
+        (plain && !local.is_empty() && !domain.is_empty() && !domain.contains('@')).then(|| id.to_string())
+    })
 }
 
 /// The message as DATA wants it: every line ending CRLF, a leading dot doubled, the closing

@@ -163,10 +163,7 @@ impl MailApp {
                     // (A guard only: the `gone` filter above has already stopped a watch whose key changed.)
                     continue;
                 }
-                let name = self.session.mailbox.account(id).map(|a| a.name.clone()).unwrap_or_default();
-                let said = mailcraft_i18n::said!("The server turned down the sign-in for {name}: sign in again", name);
-                self.status(said.in_lang(crate::i18n::current()));
-                self.note_said_problems(id, vec![said], true);
+                self.say_turned_down(id);
                 continue;
             }
             if let Some(wait) = end.map_or(Some(600), retry_after) {
@@ -276,7 +273,7 @@ impl MailApp {
         let secret = self.jmap_secret(account)?;
         let request =
             JmapMailRequest { account, email: a.email.clone(), session: server.session.clone(), bearer: server.bearer, ..Default::default() };
-        Some(JmapJob { request, secret, cancel: Arc::new(AtomicBool::new(false)) })
+        Some(JmapJob { request, secret: secret.into(), cancel: Arc::new(AtomicBool::new(false)) })
     }
 
     /// What the watch of `account` signs in with: the password the owner entered, or a token
@@ -285,7 +282,7 @@ impl MailApp {
         let a = self.session.mailbox.account(account)?;
         let mut request = SyncRequest { account: a.clone(), ..Default::default() };
         if a.kind == AccountKind::Exchange {
-            request.password = self.ews_secret(account).filter(|p| !p.is_empty())?;
+            request.password = self.ews_secret(account).filter(|p| !p.is_empty())?.into();
             return Some(request);
         }
         if a.oauth.is_some() {
