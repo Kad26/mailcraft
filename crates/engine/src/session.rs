@@ -1862,7 +1862,7 @@ pub struct Session {
     openings: u64,
     /// An edit can split a raised occurrence into an event of its own. Local events have
     /// no server link back to the series. Remember recent splits for this mailbox only.
-    pub(crate) reminder_splits: std::collections::VecDeque<(Id, Date, Id)>,
+    pub(crate) reminder_splits: Arc<std::collections::VecDeque<(Id, Date, Id)>>,
     /// How many times an undo or redo put another version of the mailbox in place.
     restored: u64,
     /// Messages being moved out of a Microsoft account that were whole in the mailbox file when
@@ -2356,7 +2356,7 @@ impl Session {
             graph_unfetchable: Default::default(),
             kept_for_now: Default::default(),
             openings: 0,
-            reminder_splits: std::collections::VecDeque::new(),
+            reminder_splits: Arc::default(),
             restored: 0,
             saved_whole: Default::default(),
             graph_said: std::collections::HashMap::new(),
@@ -5741,7 +5741,7 @@ impl Session {
         // The background fetch's waits and offline flag were the old mailbox's.
         self.driver.fetch.forget();
         self.openings = self.openings.wrapping_add(1);
-        self.reminder_splits.clear();
+        self.reminder_splits = Arc::default();
         // What the sync driver remembered is the old mailbox's: its accounts' ids may name others.
         self.driver.reset();
         // The message Undo Send waited on was the old mailbox's.
@@ -6595,9 +6595,11 @@ impl Session {
     /// steps to undo and redo are as before it. (Removing an account it added would leave no step at all,
     /// #2804.) Not for commands that tell a server something: that isn't taken back.
     pub fn all_or_nothing<T, E>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, E>) -> Result<T, E> {
+        let splits = self.reminder_splits.clone();
         let before = (self.mailbox.clone(), self.sel.clone(), self.view.folder, self.history.clone(), self.redo.clone());
         let done = f(self);
         if done.is_err() {
+            self.reminder_splits = splits;
             (self.mailbox, self.sel, self.view.folder, self.history, self.redo) = before;
             self.steps_moved = self.steps_moved.wrapping_add(1);
             self.mailbox_changed();
@@ -6898,6 +6900,8 @@ impl Session {
             let from = if id == "edit.redo" { &self.redo } else { &self.history };
             (self.history.len(), self.redo.len(), from.last().cloned())
         });
+        // An edit refused after the command runs gives its new event ID back, too.
+        let splits = self.reminder_splits.clone();
         let steps_outer = self.steps_aside.take();
         let run = spec.run;
         // Last-resort guard (never-crash): a panic in a command becomes an error and the state is restored.
@@ -7150,6 +7154,7 @@ impl Session {
                 // The mailbox put back is kept in its own file, and has the changes it had that
                 // aren't saved yet: File › Open had put another's in their place. (Its calendar
                 // servers' documents are looked for beside that file, #3411.)
+                self.reminder_splits = splits;
                 self.path = path;
                 self.dirty |= dirty;
                 // While a group is collapsed, what is read is known from the list's rows
