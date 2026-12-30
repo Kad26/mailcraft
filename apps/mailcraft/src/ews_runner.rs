@@ -31,6 +31,13 @@
 //! they did), so that the window stops and the account says it needs the certificate question. A
 //! certificate nobody may trust (expired, for another name) is told in words and never offered.
 //!
+//! **Stopping.** A run called off is over at its next request, but for a message being downloaded
+//! whole, whose answer may be large and slow: that one is given up on where it is
+//! ([`Transport::with_stop`]), its connection is closed, and the message is left as not downloaded.
+//!
+//! **How many at a time.** A message is asked for whole only by a run that has one of the
+//! [`Places`], taken once it is connected and signed in and given back when the message is decoded.
+//!
 //! **Waiting.** A busy server asks the run to wait; the thread sleeps in small steps, so that Cancel
 //! is heard, and gives up only when the run is called off.
 //!
@@ -49,18 +56,23 @@ use mailcraft_ews::{
     AuthError, Candidate, Client, HttpExchange, HttpRequest, HttpResponse, NtlmCredentials, RecipientKind, ResolveNames, Scheme, Secret,
     TransportError, auth, ntlm,
 };
+use mailcraft_model::auto_replies::EwsAutoRepliesRequest;
 use mailcraft_model::sync::{
     DirectoryKind, DirectoryPerson, EwsDirectoryRequest, EwsDirectoryResult, EwsFetchRequest, EwsMailRequest, EwsMailResult, EwsResolveRequest,
     EwsResolveResult, EwsResolved, GraphFetchResult, MAX_RESOLVE_PEOPLE, MAX_RESOLVE_TEXTS, SyncPhase, Timings,
 };
 use mailcraft_net::https::Connection;
 use mailcraft_net::{CertificateProblem, NetError};
+use mailcraft_ui_egui::auto_replies::{AutoRepliesResult, EwsAutoRepliesJob};
 use mailcraft_ui_egui::check_names::EwsResolveJob;
 use mailcraft_ui_egui::ews_calendar::EwsCalendarJob;
 use mailcraft_ui_egui::ews_mail::{EwsFetchJob, EwsJob};
 
+use crate::download_places::{Place, Places};
+
 /// What the run says when the secure connection could not be had for a reason the owner can't
 /// answer (an expired certificate, one for another server): in words with nothing of the certificate.
+/// The transport's own reason, when it has one, takes its place ([`Transport::tls_problem`]).
 const NO_SECURE_LINE: &str = "Couldn't set up a secure connection with the server";
 
 /// Why the sign-in could not be had, in words for the run's last line.
@@ -86,6 +98,15 @@ impl AuthProblem {
     }
 }
 
+/// How long one message may take to come whole: as a Microsoft account's (#3129). Every other
+/// answer has 30 seconds.
+const WHOLE_PATIENCE: Duration = Duration::from_secs(300);
+
+/// How long `request` has: more when a message whole comes with it, however much room it has for one.
+fn patience_for(request: &HttpRequest) -> Duration {
+    if request.carries_whole_message() { WHOLE_PATIENCE } else { mailcraft_net::https::PATIENCE }
+}
+
 /// How the run signs in, once the server has said.
 #[derive(Default)]
 struct SignIn {
@@ -103,6 +124,10 @@ pub(crate) struct Transport {
     trusted: String,
     /// Why the server's certificate was not accepted, when that is what stopped an exchange.
     stopped_at: Mutex<Option<CertificateProblem>>,
+    /// Why the secure connection could not be had, in the transport's words, when that is what
+    /// stopped the run: a server whose suites are all ones MailCraft doesn't use says so (#977),
+    /// and that line takes the place of [`NO_SECURE_LINE`]'s.
+    tls_stopped: Mutex<Option<String>>,
     /// The key NTLM signs in with, when the user name and password can be sent that way.
     ntlm: Option<NtlmCredentials>,
     sign_in: Mutex<SignIn>,
@@ -110,6 +135,12 @@ pub(crate) struct Transport {
     auth_problem: Mutex<Option<AuthProblem>>,
     /// How many EWS requests the run has made, for its timings ([`Transport::requests_asked`]).
     asked: AtomicU32,
+    /// What calls the run off, looked at while a whole message comes ([`Transport::with_stop`]).
+    stop: Option<Arc<AtomicBool>>,
+    /// Where the run gets its place to download a message whole ([`Transport::with_places`]), and
+    /// the one it has.
+    places: Option<Places>,
+    place: Mutex<Option<Place>>,
 }
 
 /// The host of an address (`mail.example.org` of `https://mail.example.org:444/EWS/…`), for the
@@ -128,11 +159,54 @@ impl Transport {
         Self {
             trusted: trusted.trim().to_owned(),
             stopped_at: Mutex::new(None),
+            tls_stopped: Mutex::new(None),
             ntlm: None,
             sign_in: Mutex::new(SignIn::default()),
             auth_problem: Mutex::new(None),
             asked: AtomicU32::new(0),
+            stop: None,
+            places: None,
+            place: Mutex::new(None),
         }
+    }
+
+    /// With what calls the run off: once it is set, the answer that carries a whole message is given
+    /// up on, wherever it is, and its connection closed ([`TransportError::Aborted`]). Any other
+    /// request is waited for as ever, for 30 seconds at most.
+    #[must_use]
+    pub(crate) fn with_stop(mut self, stop: &Arc<AtomicBool>) -> Self {
+        self.stop = Some(stop.clone());
+        self
+    }
+
+    /// With the places a message is downloaded whole from: the request for one goes only once the run
+    /// has a place, which it waits for connected and signed in, or until it is called off.
+    #[must_use]
+    pub(crate) fn with_places(mut self, places: &Places) -> Self {
+        self.places = Some(places.clone());
+        self
+    }
+
+    /// Takes the run's place, right before it asks for a whole message; false when it was called off
+    /// before there was one.
+    fn take_place(&self) -> bool {
+        let Some(places) = &self.places else { return true };
+        let place = places.wait(&|| self.stopped());
+        let taken = place.is_some();
+        *self.place.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = place;
+        taken
+    }
+
+    /// Gives the run's place back, if it has one: before it connects again, which nothing can
+    /// interrupt, and whenever it holds no message. (What the run keeps after its last message goes
+    /// with the transport.)
+    fn leave_place(&self) {
+        drop(self.place.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take());
+    }
+
+    /// Whether the run was called off.
+    fn stopped(&self) -> bool {
+        self.stop.as_ref().is_some_and(|stop| stop.load(Ordering::Relaxed))
     }
 
     /// With the key NTLM signs in with, for a server that offers it.
@@ -145,6 +219,13 @@ impl Transport {
     /// What the certificate question is, when the run was stopped by one.
     pub(crate) fn problem(&self) -> Option<CertificateProblem> {
         self.stopped_at.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
+    }
+
+    /// Why the secure connection could not be had, in the transport's words, when that is what
+    /// stopped the run: a server that offers only suites MailCraft doesn't use is told as such
+    /// (#977), rather than as a certificate nobody trusts.
+    pub(crate) fn tls_problem(&self) -> Option<String> {
+        self.tls_stopped.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
     }
 
     /// How the run signed in, `basic` or `ntlm`, once the server has said; `None` before.
@@ -222,7 +303,12 @@ impl Transport {
             max_response: request.max_response_bytes(),
             trusted: &self.trusted,
         };
-        mailcraft_net::https::send(&ask).map_err(|error| self.judged_for(error, request))
+        let answer = if request.carries_whole_message() {
+            mailcraft_net::https::send_heard(&ask, patience_for(request), &|| self.take_place(), &|| self.stopped())
+        } else {
+            mailcraft_net::https::send(&ask)
+        };
+        answer.map_err(|error| self.judged_for(error, request))
     }
 
     fn send(&self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
@@ -276,6 +362,109 @@ impl Transport {
         }
     }
 
+    /// A connection signed in with NTLM (its three legs), and the third leg's credential, which
+    /// the first request on it carries: `held`, the first request's connection when it is still open,
+    /// or a new one. `Err(answer)` is what the run takes for the answer when the
+    /// server said something else than a challenge, or the sign-in could not be completed.
+    fn ntlm_open(
+        &self,
+        credentials: &NtlmCredentials,
+        request: &HttpRequest,
+        mut held: Option<Connection>,
+    ) -> Result<Result<(Connection, Secret), HttpResponse>, TransportError> {
+        let (connection, signed) = loop {
+            let reused = held.is_some();
+            let mut connection = match held.take() {
+                Some(connection) => connection,
+                None => Connection::open(request.url(), &self.trusted).map_err(|e| self.judged_for(e, request))?,
+            };
+            // (Called off while it connected, which some servers take seconds over: no sign-in.)
+            if self.stopped() {
+                return Err(TransportError::Aborted);
+            }
+            let hash = connection.end_point_hash();
+            let context = ntlm::Context {
+                client_challenge: mailcraft_net::https::client_challenge().map_err(|_| TransportError::Other)?,
+                unix_seconds: u64::try_from(mailcraft_time::now()).unwrap_or(0),
+                host: host_of(request.url()),
+                channel_binding: hash.as_deref(),
+            };
+            let signed = ntlm::sign_in(credentials, &context, |negotiate| {
+                let fields = [("Authorization", negotiate.expose()), ("Content-Type", "text/xml; charset=utf-8")];
+                let ask = mailcraft_net::https::Request {
+                    method: "POST",
+                    url: request.url(),
+                    fields: &fields,
+                    body: &[],
+                    max_response: request.max_response_bytes().min(64 * 1024),
+                    trusted: &self.trusted,
+                };
+                connection.send(&ask).map(|answer| ntlm::Leg { status: answer.status, challenges: answer.challenges })
+            });
+            // The first request's connection was closed by a server or proxy that said nothing of it
+            // (no `Connection: close`): the sign-in legs have no body, so nothing of the request went
+            // out, and a new connection signs in once more, whatever the request is.
+            if reused && matches!(&signed, Err(ntlm::SignInError::Exchange(error)) if mailcraft_net::https::is_closed(error)) {
+                continue;
+            }
+            break (connection, signed);
+        };
+        match signed {
+            Ok(secret) => Ok(Ok((connection, secret))),
+            // (The connection failed before the request went: nothing was done.)
+            Err(ntlm::SignInError::Exchange(error)) => Err(self.judged_for(error, request)),
+            // The server answered something else than a challenge: that answer is the run's.
+            Err(ntlm::SignInError::Unexpected(status)) => Ok(Err(HttpResponse::new(status, Vec::new()))),
+            Err(ntlm::SignInError::Ntlm(_)) => {
+                self.note(AuthProblem::NtlmFailed);
+                Ok(Err(HttpResponse::new(401, Vec::new())))
+            }
+        }
+    }
+
+    /// A request whose answer comes little by little (Exchange's `GetStreamingEvents`), on a
+    /// connection of its own, signed in the way the run's requests are (so a request must have been
+    /// made before, to learn how: `TransportError::Other` if none was). Each piece of the answer goes
+    /// to `on_data` as it comes; `stop` is looked at every `poll`; the answer is over at `total`
+    /// at the latest. Any answer but a stream's `200` is whole, in the response.
+    pub(crate) fn stream(
+        &self,
+        request: &HttpRequest,
+        poll: Duration,
+        total: Duration,
+        stop: &dyn Fn() -> bool,
+        on_data: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<HttpResponse, TransportError> {
+        self.count_request();
+        let scheme = self.sign_in.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).scheme;
+        let (mut connection, third) = match scheme {
+            Some(Scheme::Basic) => (Connection::open(request.url(), &self.trusted).map_err(|e| self.judged_for(e, request))?, None),
+            Some(Scheme::Ntlm) => {
+                let Some(credentials) = &self.ntlm else { return Err(TransportError::Other) };
+                match self.ntlm_open(credentials, request, None)? {
+                    Ok((connection, secret)) => (connection, Some(secret)),
+                    Err(answer) => return Ok(answer),
+                }
+            }
+            None => return Err(TransportError::Other),
+        };
+        let authorization = third.as_ref().map(Secret::expose).or_else(|| request.field("authorization"));
+        let fields = Self::fields(request, authorization);
+        let ask = mailcraft_net::https::Request {
+            method: request.method().as_str(),
+            url: request.url(),
+            fields: &fields,
+            body: request.body(),
+            max_response: request.max_response_bytes(),
+            trusted: &self.trusted,
+        };
+        connection.send_streaming(&ask, poll, total, stop, on_data).map(Self::response).map_err(|error| {
+            // A wait that `stop` ended, or that ran out its time, is the caller's own doing: no word of the server's,
+            // and nothing to warn of.
+            if mailcraft_net::https::is_too_slow(&error) { TransportError::Other } else { self.judged_for(error, request) }
+        })
+    }
+
     /// A request on the held connection, opened and signed in when there is none. A connection that
     /// has closed is opened again, for a request that may be made again; one whose request may have
     /// gone out and is not to be repeated is [`TransportError::Lost`]. A request the server turns
@@ -287,6 +476,8 @@ impl Transport {
             return Ok(HttpResponse::new(401, Vec::new()));
         };
         for attempt in 0..2 {
+            // (One that signs in again has no place meanwhile.)
+            self.leave_place();
             let open = state.connection.as_ref().is_some_and(Connection::is_open);
             // (The first request's connection, if it is still open, signs in here: no new handshake.)
             let probe = state.unsigned && open;
@@ -294,52 +485,15 @@ impl Transport {
             let mut third: Option<Secret> = None;
             if fresh {
                 state.unsigned = false;
-                let mut held = state.connection.take().filter(|_| probe);
-                let (connection, signed) = loop {
-                    let reused = held.is_some();
-                    let mut connection = match held.take() {
-                        Some(connection) => connection,
-                        None => Connection::open(request.url(), &self.trusted).map_err(|e| self.judged_for(e, request))?,
-                    };
-                    let hash = connection.end_point_hash();
-                    let context = ntlm::Context {
-                        client_challenge: mailcraft_net::https::client_challenge().map_err(|_| TransportError::Other)?,
-                        unix_seconds: u64::try_from(mailcraft_time::now()).unwrap_or(0),
-                        host: host_of(request.url()),
-                        channel_binding: hash.as_deref(),
-                    };
-                    let signed = ntlm::sign_in(credentials, &context, |negotiate| {
-                        let fields = [("Authorization", negotiate.expose()), ("Content-Type", "text/xml; charset=utf-8")];
-                        let ask = mailcraft_net::https::Request {
-                            method: "POST",
-                            url: request.url(),
-                            fields: &fields,
-                            body: &[],
-                            max_response: request.max_response_bytes().min(64 * 1024),
-                            trusted: &self.trusted,
-                        };
-                        connection.send(&ask).map(|answer| ntlm::Leg { status: answer.status, challenges: answer.challenges })
-                    });
-                    // The first request's connection was closed by a server or proxy that said nothing of it
-                    // (no `Connection: close`): the sign-in legs have no body, so nothing of the request went
-                    // out, and a new connection signs in once more, whatever the request is.
-                    if reused && matches!(&signed, Err(ntlm::SignInError::Exchange(error)) if mailcraft_net::https::is_closed(error)) {
-                        continue;
+                let held = state.connection.take().filter(|_| probe);
+                match self.ntlm_open(credentials, request, held)? {
+                    Ok((connection, secret)) => {
+                        third = Some(secret);
+                        state.connection = Some(connection);
                     }
-                    break (connection, signed);
-                };
-                match signed {
-                    Ok(secret) => third = Some(secret),
-                    // (The connection failed before the request went: nothing was done.)
-                    Err(ntlm::SignInError::Exchange(error)) => return Err(self.judged_for(error, request)),
-                    // The server answered something else than a challenge: that answer is the run's.
-                    Err(ntlm::SignInError::Unexpected(status)) => return Ok(HttpResponse::new(status, Vec::new())),
-                    Err(ntlm::SignInError::Ntlm(_)) => {
-                        self.note(AuthProblem::NtlmFailed);
-                        return Ok(HttpResponse::new(401, Vec::new()));
-                    }
+                    // That answer is the run's.
+                    Err(answer) => return Ok(answer),
                 }
-                state.connection = Some(connection);
             }
             let Some(connection) = state.connection.as_mut() else { return Err(TransportError::Other) };
             let fields = Self::fields(request, third.as_ref().map(Secret::expose));
@@ -351,7 +505,12 @@ impl Transport {
                 max_response: request.max_response_bytes(),
                 trusted: &self.trusted,
             };
-            match connection.send(&ask) {
+            let answer = if request.carries_whole_message() {
+                connection.send_heard(&ask, patience_for(request), &|| self.take_place(), &|| self.stopped())
+            } else {
+                connection.send(&ask)
+            };
+            match answer {
                 // A server that keeps no sign-in past one request (IIS `Persistent-Auth: false`)
                 // answers a request sent on a signed-in connection without credentials with 401:
                 // the server did nothing with it, so sign in again on a new connection and send
@@ -382,8 +541,12 @@ impl Transport {
     }
 
     /// What a failed exchange is to the run, for `request`: a request that is never repeated and may
-    /// have gone out is lost, not a failure to connect.
+    /// have gone out is lost, not a failure to connect. Whatever went wrong with a whole message, a
+    /// run called off meanwhile was called off, not failed by its server.
     fn judged_for(&self, error: NetError, request: &HttpRequest) -> TransportError {
+        if request.carries_whole_message() && self.stopped() {
+            return TransportError::Aborted;
+        }
         // (Not reached the server, or not past the handshake: nothing of the request went out.)
         let after_write = !request.is_repeatable()
             && !matches!(error, NetError::Connect { .. } | NetError::Certificate(_) | NetError::Tls { .. } | NetError::Config(_));
@@ -400,10 +563,18 @@ impl Transport {
                 *self.stopped_at.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(*problem);
                 TransportError::Tls
             }
-            NetError::Tls { .. } => TransportError::Tls,
+            // (The reason is kept: it may be a server with no suite in common, which is worth
+            // saying in its own words, #977.)
+            NetError::Tls { reason, .. } => {
+                *self.tls_stopped.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(reason.to_string());
+                TransportError::Tls
+            }
             NetError::Connect { .. } => TransportError::Unreachable,
             // (One answer past the limit is that message's own fault, not the server being out of reach.)
             too_long if mailcraft_net::https::is_too_long(&too_long) => TransportError::BodyTooLarge,
+            slow if mailcraft_net::https::is_too_slow(&slow) => TransportError::TimedOut,
+            // (The owner's doing, or a message no longer waited for: no failure of the server's.)
+            stopped if mailcraft_net::https::is_stopped(&stopped) => TransportError::Aborted,
             other => {
                 log::warn!("ews transport: a failure of no known kind: {other}");
                 TransportError::Other
@@ -416,14 +587,34 @@ impl HttpExchange for Transport {
     fn exchange(&self, request: &HttpRequest) -> impl Future<Output = Result<HttpResponse, TransportError>> {
         // (The call blocks, on the run's own thread.)
         self.count_request();
-        ready(self.send(request))
+        // (The message before this one is decoded by now: its place is another's while this one
+        // connects.)
+        self.leave_place();
+        let answer = self.send(request);
+        if answer.is_err() {
+            self.leave_place();
+        }
+        ready(answer)
+    }
+}
+
+/// The transport's own reason for a secure connection that failed, in the place of the words of a
+/// line that only says it did, so that a server whose suites are all ones MailCraft doesn't use is
+/// told as that (#977). Without such a line nothing is said: the request that failed was one the
+/// run can do without, and it went on.
+fn say_why(errors: &mut [String], tls: Option<&str>) {
+    let Some(tls) = tls else { return };
+    for line in errors {
+        if let Some(before) = line.strip_suffix(NO_SECURE_LINE) {
+            *line = format!("{before}{tls}");
+        }
     }
 }
 
 /// The last piece of a run, with the certificate question in it when a certificate stopped the run:
 /// the fingerprint of one the owner may be asked about, else the words that it can't be trusted. The
 /// line the run wrote for the secure connection that failed is replaced, not added to.
-pub(crate) fn settled(mut piece: EwsMailResult, problem: Option<&CertificateProblem>, auth: Option<AuthProblem>) -> EwsMailResult {
+pub(crate) fn settled(mut piece: EwsMailResult, problem: Option<&CertificateProblem>, tls: Option<&str>, auth: Option<AuthProblem>) -> EwsMailResult {
     // A sign-in that could not be had is told in words, and is no password to ask for again.
     if let Some(auth) = auth.filter(|_| !piece.partial) {
         piece.auth_refused = false;
@@ -434,7 +625,12 @@ pub(crate) fn settled(mut piece: EwsMailResult, problem: Option<&CertificateProb
         }
         return piece;
     }
-    let Some(problem) = problem.filter(|_| !piece.partial) else { return piece };
+    let Some(problem) = problem.filter(|_| !piece.partial) else {
+        if !piece.partial {
+            say_why(&mut piece.errors, tls);
+        }
+        return piece;
+    };
     piece.errors.retain(|line| line != NO_SECURE_LINE);
     piece.whole = false;
     if problem.can_be_trusted() {
@@ -447,7 +643,12 @@ pub(crate) fn settled(mut piece: EwsMailResult, problem: Option<&CertificateProb
 }
 
 /// The same for a batch fetched: no question can be asked from there, so it is told in words.
-pub(crate) fn settled_fetch(mut result: GraphFetchResult, problem: Option<&CertificateProblem>, auth: Option<AuthProblem>) -> GraphFetchResult {
+pub(crate) fn settled_fetch(
+    mut result: GraphFetchResult,
+    problem: Option<&CertificateProblem>,
+    tls: Option<&str>,
+    auth: Option<AuthProblem>,
+) -> GraphFetchResult {
     if let Some(auth) = auth {
         result.errors.insert(0, format!("Couldn't download the messages from the server: {}", auth.words()));
         return result;
@@ -455,6 +656,8 @@ pub(crate) fn settled_fetch(mut result: GraphFetchResult, problem: Option<&Certi
     if let Some(problem) = problem {
         result.errors.retain(|line| !line.ends_with(NO_SECURE_LINE));
         result.errors.insert(0, format!("Couldn't download the messages from the server: {problem}"));
+    } else {
+        say_why(&mut result.errors, tls);
     }
     result
 }
@@ -464,6 +667,7 @@ pub(crate) fn settled_fetch(mut result: GraphFetchResult, problem: Option<&Certi
 pub(crate) fn settled_directory(
     mut result: EwsDirectoryResult,
     problem: Option<&CertificateProblem>,
+    tls: Option<&str>,
     auth: Option<AuthProblem>,
 ) -> EwsDirectoryResult {
     if let Some(auth) = auth {
@@ -476,7 +680,10 @@ pub(crate) fn settled_directory(
         }
         return result;
     }
-    let Some(problem) = problem else { return result };
+    let Some(problem) = problem else {
+        say_why(&mut result.errors, tls);
+        return result;
+    };
     result.errors.retain(|line| line != NO_SECURE_LINE);
     if problem.can_be_trusted() {
         result.untrusted = problem.info().fingerprint.clone();
@@ -526,7 +733,7 @@ pub(crate) fn run_mail(job: EwsJob, wake: &egui::Context) -> Receiver<EwsMailRes
     let (tx, rx) = sync_channel(8);
     let wake = wake.clone();
     let spawned = std::thread::Builder::new().name("exchange send/receive".into()).spawn(move || {
-        let EwsJob { mut request, secret, cancel } = job;
+        let EwsJob { mut request, secret, cancel, on_screen } = job;
         // What is to go Digitally signed is signed first; what can't be is held (#30). Stopped
         // meanwhile, no more is signed: what is left waits in the Outbox for the next run.
         let held = crate::signing::sign_sends(&mut request.sends, &|| cancel.load(Ordering::Relaxed));
@@ -535,7 +742,8 @@ pub(crate) fn run_mail(job: EwsJob, wake: &egui::Context) -> Receiver<EwsMailRes
         {
             return;
         }
-        run_mail_with(&request, &secret, &cancel, &mut |piece| {
+        let follow = || mailcraft_ui_egui::ews_mail::on_screen_now(&on_screen);
+        run_mail_following(&request, &secret, &cancel, &follow, &mut |piece| {
             // Nobody is listening any more (the window closed): stop.
             if tx.send(piece).is_err() {
                 cancel.store(true, Ordering::Relaxed);
@@ -595,7 +803,20 @@ impl Lap {
 }
 
 /// [`run_mail`] on this thread: every piece through `emit`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn run_mail_with(request: &EwsMailRequest, password: &str, cancel: &AtomicBool, emit: &mut dyn FnMut(EwsMailResult)) {
+    run_mail_following(request, password, cancel, &|| None, emit);
+}
+
+/// [`run_mail_with`], with `on_screen` saying which folder is on screen now (its server id), read
+/// next in a run of every folder ([`mailcraft_ews::sync_mail_following`]).
+pub(crate) fn run_mail_following(
+    request: &EwsMailRequest,
+    password: &str,
+    cancel: &AtomicBool,
+    on_screen: &dyn Fn() -> Option<String>,
+    emit: &mut dyn FnMut(EwsMailResult),
+) {
     let client = match client(&request.url, &request.username, &request.email, password) {
         Ok(client) => client,
         Err(why) => return emit(mailcraft_ews::failed_run(request, why)),
@@ -603,8 +824,8 @@ pub(crate) fn run_mail_with(request: &EwsMailRequest, password: &str, cancel: &A
     let transport = Transport::new(&request.trusted).with_ntlm(ntlm_key(&request.username, &request.email, password));
     let mut pause = |ms: u32| wait(cancel, ms);
     let mut lap = Lap::start(transport.requests_asked());
-    crate::block_on::block_on(mailcraft_ews::sync_mail(&client, &transport, request, cancel, &mut pause, &mut |piece| {
-        let mut piece = settled(piece, transport.problem().as_ref(), transport.auth_problem());
+    crate::block_on::block_on(mailcraft_ews::sync_mail_following(&client, &transport, request, cancel, &mut pause, on_screen, &mut |piece| {
+        let mut piece = settled(piece, transport.problem().as_ref(), transport.tls_problem().as_deref(), transport.auth_problem());
         piece.timings = lap.take(phase_of(request.inbox_pass, &piece, lap.phase), transport.requests_asked());
         // How it signed in: File › Info says so.
         if let Some(scheme) = transport.scheme_name() {
@@ -614,13 +835,14 @@ pub(crate) fn run_mail_with(request: &EwsMailRequest, password: &str, cancel: &A
     }));
 }
 
-/// Fetches messages of an Exchange server account whole on a thread of its own.
-pub(crate) fn run_fetch(job: EwsFetchJob, wake: &egui::Context) -> Receiver<GraphFetchResult> {
+/// Fetches messages of an Exchange server account whole on a thread of its own, each once there is
+/// a place for it among `places`.
+pub(crate) fn run_fetch(job: EwsFetchJob, wake: &egui::Context, places: &Places) -> Receiver<GraphFetchResult> {
     let (tx, rx) = std::sync::mpsc::channel();
-    let wake = wake.clone();
+    let (wake, places) = (wake.clone(), places.clone());
     let spawned = std::thread::Builder::new().name("exchange message download".into()).spawn(move || {
         let EwsFetchJob { request, secret, cancel } = job;
-        let _ = tx.send(run_fetch_with(&request, &secret, &cancel));
+        let _ = tx.send(run_fetch_with(&request, &secret, &cancel, &places));
         wake.request_repaint();
     });
     if let Err(e) = spawned {
@@ -630,17 +852,22 @@ pub(crate) fn run_fetch(job: EwsFetchJob, wake: &egui::Context) -> Receiver<Grap
 }
 
 /// [`run_fetch`] on this thread.
-pub(crate) fn run_fetch_with(request: &EwsFetchRequest, password: &str, cancel: &Arc<AtomicBool>) -> GraphFetchResult {
+pub(crate) fn run_fetch_with(request: &EwsFetchRequest, password: &str, cancel: &Arc<AtomicBool>, places: &Places) -> GraphFetchResult {
     let client = match client(&request.url, &request.username, &request.email, password) {
         Ok(client) => client,
         Err(why) => {
             return GraphFetchResult { account: request.account, email: request.email.clone(), errors: vec![why.to_owned()], ..Default::default() };
         }
     };
-    let transport = Transport::new(&request.trusted).with_ntlm(ntlm_key(&request.username, &request.email, password));
-    let mut pause = |ms: u32| wait(cancel, ms);
+    let transport =
+        Transport::new(&request.trusted).with_ntlm(ntlm_key(&request.username, &request.email, password)).with_stop(cancel).with_places(places);
+    // (A busy server is waited out without a place.)
+    let mut pause = |ms: u32| {
+        transport.leave_place();
+        wait(cancel, ms)
+    };
     let result = crate::block_on::block_on(mailcraft_ews::fetch_messages(&client, &transport, request, cancel, &mut pause));
-    settled_fetch(result, transport.problem().as_ref(), transport.auth_problem())
+    settled_fetch(result, transport.problem().as_ref(), transport.tls_problem().as_deref(), transport.auth_problem())
 }
 
 /// Looks names up in the address list of an Exchange server account on a thread of its own
@@ -673,6 +900,78 @@ pub(crate) fn run_calendar(job: EwsCalendarJob, wake: &egui::Context) -> Receive
         log::error!("couldn't start reading the calendar of an Exchange server account: {e}");
     }
     rx
+}
+
+/// Reads (and first changes, as the job says) an Exchange server account's automatic replies
+/// (#2110) on a thread of its own: `mailcraft_ews::oof::automatic_replies`, at the account's own
+/// server, with the same sign-in, certificate and caps as every other request of the account.
+pub(crate) fn run_auto_replies(job: EwsAutoRepliesJob, wake: &egui::Context) -> Receiver<AutoRepliesResult> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let wake = wake.clone();
+    let spawned = std::thread::Builder::new().name("exchange automatic replies".into()).spawn(move || {
+        let EwsAutoRepliesJob { request, secret, cancel } = job;
+        let _ = tx.send(run_auto_replies_with(&request, &secret, &cancel));
+        wake.request_repaint();
+    });
+    if let Err(e) = spawned {
+        log::error!("couldn't start reading an Exchange server account's automatic replies: {e}");
+    }
+    rx
+}
+
+/// [`run_auto_replies`] on this thread.
+pub(crate) fn run_auto_replies_with(request: &EwsAutoRepliesRequest, password: &str, cancel: &Arc<AtomicBool>) -> AutoRepliesResult {
+    let mut out = AutoRepliesResult { account: request.account, ..Default::default() };
+    let line = if request.change.is_some() { REPLIES_CHANGE } else { REPLIES_READ };
+    let client = match client(&request.url, &request.username, &request.email, password) {
+        Ok(client) => client,
+        Err(why) => {
+            out.error = format!("{line}: {why}");
+            return out;
+        }
+    };
+    let transport = Transport::new(&request.trusted).with_ntlm(ntlm_key(&request.username, &request.email, password));
+    let run = crate::block_on::block_on(mailcraft_ews::automatic_replies(
+        &client,
+        &transport,
+        &request.email,
+        request.change.as_ref(),
+        cancel,
+        &mut |ms| wait(cancel, ms.min(MOST_RESOLVE_WAIT_MS)),
+    ));
+    auto_replies_result(out, request.change.is_some(), run, transport.problem().as_ref(), transport.auth_problem())
+}
+
+/// How a job of the automatic replies that failed begins its line: a change that never went, or
+/// a read (one after a change that went counts as a read).
+const REPLIES_READ: &str = "Couldn't read the automatic replies";
+const REPLIES_CHANGE: &str = "Couldn't change the automatic replies";
+
+/// What a job of `mailcraft_ews::automatic_replies` came to, for the window. A change the server
+/// took is said as taken even when the read after it failed: that failure is a read's, as the
+/// Microsoft host says it (#2255 review), never "couldn't change". A change refused before it
+/// went says why.
+pub(crate) fn auto_replies_result(
+    mut out: AutoRepliesResult,
+    changing: bool,
+    run: mailcraft_ews::OofRun,
+    problem: Option<&CertificateProblem>,
+    auth: Option<AuthProblem>,
+) -> AutoRepliesResult {
+    let line = if changing && !run.changed { REPLIES_CHANGE } else { REPLIES_READ };
+    out.setting = run.setting;
+    out.changed = run.changed;
+    out.write_denied = run.denied;
+    if let Some(error) = run.error.filter(|_| !run.denied) {
+        out.auth_refused = matches!(error, mailcraft_ews::Error::Unauthorized) && auth.is_none();
+        let said = match error {
+            mailcraft_ews::Error::TooLarge if run.refused => "a reply is too long for the server".to_string(),
+            _ if run.refused => "the change can't be sent as it is".to_string(),
+            error => server_words(&error, problem, auth),
+        };
+        out.error = format!("{line}: {said}");
+    }
+    out
 }
 
 /// How long a busy server is waited for before a name is asked again, at most.
@@ -751,10 +1050,22 @@ fn run_address_list(request: &EwsResolveRequest, password: &str, cancel: &Arc<At
         }
     };
     let transport = Transport::new(&request.trusted).with_ntlm(ntlm_key(&request.username, &request.email, password));
+    // Whether the account's own entry may still be looked up by its address, for its
+    // organisation: when the address book was read without one (now, or the generation held,
+    // which the server publishes still), or the server's own answer says it can't be had. Not
+    // when the list held has it, nor after a failure to reach the server.
+    let mut look_up_own = false;
     match crate::block_on::block_on(mailcraft_ews::oab::fetch(&transport, &request.url, &request.email, &secret, cancel, request.address_list_held)) {
-        Ok(Some(list)) => out.address_list = Some(list),
+        Ok(Some(list)) => {
+            out.own_addresses.clone_from(&list.own_addresses);
+            look_up_own = list.own_addresses.is_none();
+            out.address_list = Some(list);
+        }
         // The server publishes the generation held: nothing was downloaded.
-        Ok(None) => out.address_list_unchanged = true,
+        Ok(None) => {
+            out.address_list_unchanged = true;
+            look_up_own = request.own_not_held;
+        }
         Err(OabError::Ews(error)) => {
             out.auth_refused = matches!(error, mailcraft_ews::Error::Unauthorized) && transport.auth_problem().is_none();
             let said = resolve_words(&error, transport.problem().as_ref(), transport.auth_problem());
@@ -765,19 +1076,67 @@ fn run_address_list(request: &EwsResolveRequest, password: &str, cancel: &Arc<At
         Err(OabError::NotPublished) => {
             out.error = Some(format!("{LINE}: the server publishes none for this account"));
             out.address_list_lasting = true;
+            look_up_own = true;
+        }
+        // (The password was taken a request earlier: it is kept.)
+        Err(OabError::Refused) => {
+            let why = transport.auth_problem().map_or("the server doesn't let this account read it", AuthProblem::words);
+            out.error = Some(format!("{LINE}: {why}"));
+            out.address_list_lasting = true;
         }
         Err(OabError::TooLarge) => {
             out.error = Some(format!("{LINE}: it is larger than MailCraft downloads"));
             out.address_list_lasting = true;
+            look_up_own = true;
         }
         Err(OabError::File(_)) => {
             out.error = Some(format!("{LINE}: the file the server sent can't be read"));
             out.address_list_lasting = true;
+            look_up_own = true;
         }
         // Nobody waits for it: the mailbox was closed or replaced meanwhile.
         Err(OabError::Cancelled) => {}
     }
+    if look_up_own && !cancel.load(Ordering::Relaxed) {
+        match own_addresses_looked_up(request, password, &transport) {
+            // (Fewer than the address list's entry gives: it never replaces what that said.)
+            Ok(said) => {
+                out.own_looked_up = said.is_some();
+                out.own_addresses = said;
+            }
+            // Said, so that Read from server tells it; what the server said before is kept. (A
+            // failure of the address book itself is said first.)
+            Err(why) => {
+                out.error.get_or_insert(why);
+            }
+        }
+    }
     out
+}
+
+/// What the account's own entry in the organisation's address list says its mailbox takes mail
+/// at besides its address, looked up by that address (`ResolveNames`, to the account's own server
+/// alone): the addresses of the mailbox found with it, of which the schema gives three at most,
+/// cleaned ([`mailcraft_model::organisation::clean_server_addresses`]). `None` when it finds no
+/// mailbox with that address; why, in words for the owner, when the look-up fails.
+fn own_addresses_looked_up(request: &EwsResolveRequest, password: &str, transport: &Transport) -> Result<Option<Vec<String>>, String> {
+    const LINE: &str = "Couldn't ask the server which addresses your mailbox takes mail at";
+    let email = request.email.trim();
+    // (An address that can't be looked up has no entry to find.)
+    let Some(lookup) = ResolveNames::new(email) else { return Ok(None) };
+    let client = client(&request.url, &request.username, &request.email, password).map_err(|why| format!("{LINE}: {why}"))?;
+    let found = crate::block_on::block_on(client.resolve_names(transport, &lookup))
+        .map_err(|error| format!("{LINE}: {}", server_words(&error, transport.problem().as_ref(), transport.auth_problem())))?;
+    let Some(own) = found
+        .candidates
+        .into_iter()
+        .filter(|c| c.kind == RecipientKind::Mailbox)
+        .find(|c| c.email.trim().eq_ignore_ascii_case(email) || c.addresses.iter().any(|a| a.trim().eq_ignore_ascii_case(email)))
+    else {
+        return Ok(None);
+    };
+    let said = std::iter::once(own.email.as_str()).chain(own.addresses.iter().map(String::as_str));
+    Ok(Some(mailcraft_model::organisation::clean_server_addresses(email, said)))
 }
 
 /// The person a candidate of the address list is to the window.
@@ -807,13 +1166,19 @@ fn directory_person(c: Candidate) -> DirectoryPerson {
 
 /// Why a look-up stopped, in words for the owner.
 fn resolve_words(error: &mailcraft_ews::Error, problem: Option<&CertificateProblem>, auth: Option<AuthProblem>) -> String {
-    use mailcraft_ews::Error;
     const LINE: &str = "Couldn't look the names up in the organisation's address list";
+    format!("{LINE}: {}", server_words(error, problem, auth))
+}
+
+/// Why a request of an Exchange server account failed, in words that name neither the server nor
+/// anybody.
+fn server_words(error: &mailcraft_ews::Error, problem: Option<&CertificateProblem>, auth: Option<AuthProblem>) -> String {
+    use mailcraft_ews::Error;
     if let Some(auth) = auth {
-        return format!("{LINE}: {}", auth.words());
+        return auth.words().to_string();
     }
     if let Some(problem) = problem {
-        return format!("{LINE}: {problem}");
+        return problem.to_string();
     }
     let why = match error {
         Error::Unauthorized => "the server turned the password down",
@@ -824,7 +1189,7 @@ fn resolve_words(error: &mailcraft_ews::Error, problem: Option<&CertificateProbl
         Error::Server(_) => "the server refused",
         _ => "the server's answer can't be read",
     };
-    format!("{LINE}: {why}")
+    why.to_string()
 }
 
 /// [`run_calendar`] on this thread.
@@ -845,7 +1210,7 @@ pub(crate) fn run_calendar_with(request: &EwsDirectoryRequest, password: &str, c
     let transport = Transport::new(&request.trusted).with_ntlm(ntlm_key(&request.username, &request.email, password));
     let mut pause = |ms: u32| wait(cancel, ms);
     let result = crate::block_on::block_on(mailcraft_ews::sync_directory(&client, &transport, request, cancel, &mut pause));
-    let mut result = settled_directory(result, transport.problem().as_ref(), transport.auth_problem());
+    let mut result = settled_directory(result, transport.problem().as_ref(), transport.tls_problem().as_deref(), transport.auth_problem());
     if let Some(scheme) = transport.scheme_name() {
         scheme.clone_into(&mut result.signed_in_with);
     }

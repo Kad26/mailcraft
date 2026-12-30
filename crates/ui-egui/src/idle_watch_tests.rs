@@ -221,6 +221,124 @@ fn a_mailbox_taking_the_place_of_the_open_one_stops_every_watch() {
     assert!(stop.load(Ordering::Relaxed) && !app.idle.watching(account));
 }
 
+#[test]
+fn more_mail_turns_an_exchange_accounts_waiting_push_only_run_into_a_light_one() {
+    let (mut app, _imap, ews, host) = exchange_window();
+    app.passwords.insert(ews, "hunter2".into());
+    app.idle_tick();
+    app.session.driver.round.queue.push_back((ews, true));
+    app.session.driver.round.push_only_next.insert(ews);
+    let tx = host.lock().unwrap().say[0].0.clone();
+    tx.send(IdleNote::Arrived).unwrap();
+    app.idle_tick();
+    assert_eq!(app.session.driver.round.queue.len(), 1);
+    assert!(!app.session.driver.round.push_only_next.contains(&ews));
+    assert!(app.session.driver.round.light_next.contains(&ews), "it reads the Inbox, not every folder");
+}
+
+/// The window of [`window`] with an Exchange server account as well (its server's notifications).
+fn exchange_window() -> (MailApp, Id, Id, Arc<Mutex<Host>>) {
+    let (mut app, imap, host) = window();
+    let ews = app
+        .execute(
+            "account.add",
+            json!({"email": "noor@corp.example", "kind": "exchange", "ews": {"url": "https://mail.corp.example/EWS/Exchange.asmx", "username": "CORP\\noor"}}),
+        )
+        .unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    app.session.prefs.sync_minutes = 5;
+    (app, imap, ews, host)
+}
+
+#[test]
+fn an_exchange_account_with_a_password_in_memory_is_listened_for_through_its_servers_notifications() {
+    let (mut app, _imap, ews, host) = exchange_window();
+    // No password: nothing is asked of anybody.
+    app.idle_tick();
+    assert!(host.lock().unwrap().asked.is_empty());
+    app.passwords.insert(ews, "hunter2".into());
+    app.idle_tick();
+    app.idle_tick();
+    let asked = host.lock().unwrap().asked.clone();
+    assert_eq!(asked.len(), 1, "one watch for one account");
+    assert_eq!((asked[0].account.id, asked[0].account.kind, asked[0].secret()), (ews, mailcraft_model::AccountKind::Exchange, "hunter2"));
+    assert!(app.idle.watching(ews));
+}
+
+#[test]
+fn an_exchange_account_its_server_turned_down_is_not_listened_for_until_the_owner_signs_in_again() {
+    let (mut app, _imap, ews, host) = exchange_window();
+    app.passwords.insert(ews, "hunter2".into());
+    app.jmap_refused.insert(ews);
+    app.idle_tick();
+    assert!(host.lock().unwrap().asked.is_empty() && !app.idle.watching(ews));
+    app.jmap_refused.remove(&ews);
+    app.idle_tick();
+    assert!(app.idle.watching(ews));
+}
+
+#[test]
+fn news_from_an_exchange_server_queues_the_accounts_run_and_a_changed_server_or_password_is_a_new_watch() {
+    let (mut app, _imap, ews, host) = exchange_window();
+    app.passwords.insert(ews, "hunter2".into());
+    app.idle_tick();
+    let (tx, first) = {
+        let host = host.lock().unwrap();
+        (host.say[0].0.clone(), host.say[0].1.clone())
+    };
+    tx.send(IdleNote::Arrived).unwrap();
+    app.idle_tick();
+    assert_eq!(app.session.driver.round.queue.iter().copied().collect::<Vec<_>>(), vec![(ews, true)]);
+    // A light run (the Inbox and the folder on screen): new mail doesn't read every folder, the
+    // calendar and the contacts again (#2594).
+    assert!(app.session.driver.round.light_next.contains(&ews));
+    // A changed password alone is a new watch, so is a changed server, and so is a changed certificate.
+    app.passwords.insert(ews, "other".into());
+    app.idle_tick();
+    assert!(first.load(Ordering::Relaxed));
+    assert_eq!(host.lock().unwrap().asked.len(), 2);
+    app.session.mailbox.account_mut(ews).unwrap().ews.as_mut().unwrap().url = "https://mail2.corp.example/EWS/Exchange.asmx".into();
+    app.idle_tick();
+    assert_eq!(host.lock().unwrap().asked.len(), 3);
+    app.session.mailbox.account_mut(ews).unwrap().ews.as_mut().unwrap().trusted = "ab".repeat(32);
+    app.idle_tick();
+    assert_eq!(host.lock().unwrap().asked.len(), 4);
+}
+
+#[test]
+fn an_exchange_watch_whose_password_is_turned_down_forgets_it_tells_the_owner_and_is_not_started_again() {
+    let (mut app, _imap, ews, host) = exchange_window();
+    app.passwords.insert(ews, "hunter2".into());
+    app.idle_tick();
+    host.lock().unwrap().say[0].0.send(IdleNote::Ended(IdleEnd::Refused)).unwrap();
+    app.idle_tick();
+    // Forgotten, as after a turned-down run: Sign In Again is offered and nothing goes by itself.
+    assert!(!app.passwords.contains_key(&ews) && app.ews_turned_down(ews));
+    assert!(app.jmap_refused.contains(&ews) && !app.idle.watching(ews));
+    assert_eq!(
+        app.status_msg.as_ref().map(|(said, _)| said.as_str()),
+        Some("The server turned down the sign-in for noor@corp.example: sign in again")
+    );
+    // Not after the ten minutes either: the same password would be turned down again.
+    app.session.clock.now = Some(app.session.now() + 3600);
+    app.idle_tick();
+    assert_eq!(host.lock().unwrap().asked.len(), 1);
+
+    // A password typed while the watch was ending is the owner's new one: kept, and listened with.
+    let (mut app, _imap, ews, host) = exchange_window();
+    app.passwords.insert(ews, "hunter2".into());
+    app.idle_tick();
+    app.passwords.insert(ews, "new-one".into());
+    host.lock().unwrap().say[0].0.send(IdleNote::Ended(IdleEnd::Refused)).unwrap();
+    app.idle_tick();
+    assert_eq!(app.passwords.get(&ews).map(|s| s.as_str()), Some("new-one"));
+    assert!(!app.jmap_refused.contains(&ews));
+    // ...and a new watch went out with it, the old one being gone.
+    assert!(app.idle.watching(ews));
+    assert_eq!(host.lock().unwrap().asked.len(), 2);
+}
+
 // JMAP accounts, where the host listens to their event source (#1522).
 
 const SESSION: &str = "https://jmap.example.org/jmap/session";
@@ -246,7 +364,7 @@ fn jmap_window() -> (MailApp, Id, Arc<Mutex<PushHost>>) {
     app.services.jmap_push = Some(Box::new(move |job: crate::jmap_mail::JmapJob| {
         let (tx, notes) = mpsc::channel();
         let mut host = note.lock().unwrap();
-        host.asked.push((job.request, job.secret));
+        host.asked.push((job.request, job.secret.to_string()));
         host.say.push((tx, job.cancel.clone()));
         IdleWatch { stop: job.cancel, notes }
     }));
@@ -374,7 +492,7 @@ fn an_event_source_that_alone_turns_the_secret_down_leaves_the_timer_running_and
 }
 
 #[test]
-fn a_jmap_watch_whose_secret_is_turned_down_waits_for_the_owner_and_an_imap_one_for_ten_minutes() {
+fn a_jmap_watch_whose_secret_is_turned_down_waits_for_the_owner_and_an_imap_one_until_a_run_is_let_in() {
     let (mut app, account, host) = jmap_window();
     app.passwords.insert(account, "token-typed".into());
     app.idle_tick();
@@ -413,7 +531,7 @@ fn a_jmap_watch_whose_secret_is_turned_down_waits_for_the_owner_and_an_imap_one_
     app.idle_tick();
     assert_eq!(host.lock().unwrap().asked.len(), 2);
 
-    // An IMAP account is left alone for ten minutes, as before.
+    // An IMAP account is left alone until a run was let in (#2804).
     let (mut app, account, host) = window();
     app.session.prefs.sync_minutes = 5;
     app.passwords.insert(account, "hunter2".into());
@@ -424,6 +542,9 @@ fn a_jmap_watch_whose_secret_is_turned_down_waits_for_the_owner_and_an_imap_one_
     app.idle_tick();
     assert_eq!(host.lock().unwrap().asked.len(), 1);
     app.session.clock.now = Some(app.session.now() + 10 * 60 + 1);
+    app.idle_tick();
+    assert_eq!(host.lock().unwrap().asked.len(), 1);
+    app.session.end_sign_in_wait(account, false);
     app.idle_tick();
     assert_eq!(host.lock().unwrap().asked.len(), 2);
 }
@@ -485,7 +606,7 @@ fn a_jmap_watch_that_ends_otherwise_keeps_the_secret_and_tells_nobody() {
         app.idle_tick();
         host.lock().unwrap().say[0].0.send(IdleNote::Ended(end)).unwrap();
         app.idle_tick();
-        assert_eq!(app.passwords.get(&account).map(String::as_str), Some("token-typed"), "{end:?}");
+        assert_eq!(app.passwords.get(&account).map(|s| s.as_str()), Some("token-typed"), "{end:?}");
         assert!(!app.jmap_refused.contains(&account) && app.can_sync_quietly(account), "{end:?}");
         assert!(app.status_msg.is_none() && !app.has_sync_problems(), "{end:?}");
         assert!(app.dialog.is_none(), "{end:?}");
@@ -540,4 +661,70 @@ fn a_state_change_heard_while_the_catch_up_run_waits_queues_nothing_more() {
     tx.send(IdleNote::Arrived).unwrap();
     app.idle_tick();
     assert_eq!(app.session.driver.round.queue.iter().copied().collect::<Vec<_>>(), vec![(account, true)]);
+}
+
+/// #2804, second review: a server said no to the password without a code. The run keeps it and waits
+/// longer and longer; the watch for new mail must not go on showing it every ten minutes.
+#[test]
+fn r2_the_watch_minds_the_wait_after_an_unclear_sign_in() {
+    let (mut app, account, host) = window();
+    app.session.clock.now = Some(1_791_993_600);
+    app.session.prefs.sync_minutes = 5;
+    app.services.sync = Some(Box::new(|_| mpsc::channel().1));
+    app.passwords.insert(account, "changed since".into());
+    app.idle_tick();
+    assert_eq!(host.lock().unwrap().asked.len(), 1);
+    // The server turns the watch's sign-in away, and every one after it, for six hours.
+    host.lock().unwrap().say.last().unwrap().0.send(IdleNote::Ended(IdleEnd::Refused)).unwrap();
+    app.idle_tick();
+    let (began, mut tried) = (app.session.now(), Vec::new());
+    for minute in 1..=6 * 60 {
+        app.session.clock.now = Some(began + minute * 60);
+        app.idle_tick();
+        // (What the round does of it: the clock's own round asks this before it starts an account.)
+        if app.can_sync_quietly(account) {
+            tried.push(minute);
+            let no = mailcraft_model::sync::SignInNo { said: "LOGIN failed.".into(), ask: true };
+            app.session.note_sign_in_no(account, false, &no);
+        }
+    }
+    assert_eq!(host.lock().unwrap().asked.len(), 1, "the watch signed in again");
+    // A watch under way ends when a run is turned away meanwhile.
+    app.session.end_sign_in_wait(account, false);
+    app.idle_tick();
+    assert!(app.idle.watching(account), "let in, it is watched again");
+    app.session.note_sign_in_no(account, false, &mailcraft_model::sync::SignInNo { said: "LOGIN failed.".into(), ask: true });
+    app.idle_tick();
+    assert!(!app.idle.watching(account));
+    // (The first at once: a no to the watch says nothing of a run.)
+    assert_eq!(tried, [1, 6, 16, 36, 76, 156, 316], "longer and longer");
+}
+
+/// Third review: a server that allows one connection says no to the watch alone, and lets every
+/// Send/Receive in. How long do rounds and what the owner sends stand still for the watch's sake?
+#[test]
+fn r3_a_server_that_only_refuses_the_watch_does_not_hold_up_send_and_receive() {
+    let (mut app, account, host) = window();
+    app.session.clock.now = Some(1_791_993_600);
+    app.session.prefs.sync_minutes = 5;
+    app.services.sync = Some(Box::new(|_| mpsc::channel().1));
+    app.passwords.insert(account, "good".into());
+    let (began, mut held) = (app.session.now(), 0);
+    for minute in 0..6 * 60 {
+        app.session.clock.now = Some(began + minute * 60);
+        app.idle_tick();
+        let asked = host.lock().unwrap().asked.len();
+        if app.idle.watching(account) {
+            host.lock().unwrap().say.last().unwrap().0.send(IdleNote::Ended(IdleEnd::Refused)).unwrap();
+            app.idle_tick();
+        }
+        if app.can_sync_quietly(account) {
+            // The round goes, and the server lets it in.
+            app.session.end_sign_in_wait(account, false);
+        } else {
+            held += 1;
+        }
+        let _ = asked;
+    }
+    assert!(held == 0, "{held} of 360 minutes nothing was sent or received, {} watches", host.lock().unwrap().asked.len());
 }

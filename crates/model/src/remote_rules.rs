@@ -68,7 +68,7 @@ impl RemoteRule {
         self.id = key(&self.id);
         self.move_to = key(&self.move_to);
         self.copy_to = key(&self.copy_to);
-        self.name = clean_name(&line(&self.name, MAX_NAME)).unwrap_or_else(|| "(no name)".into());
+        self.name = clean_name(&self.name).unwrap_or_else(|| "(no name)".into());
         let mut cut: Vec<&str> = Vec::new();
         let mut note = |part: &'static str| {
             if !cut.contains(&part) {
@@ -118,7 +118,7 @@ impl RemoteRule {
                 // What no server's rule does (a server's list that says so is not believed): such a
                 // rule would do it here, at Run Rules Now (#566).
                 Action::FlagFor(_) | Action::ClearFlag | Action::ClearCategories => note(CUT_NOT_SERVERS),
-                Action::Categorize(c) => match clean_name(&c) {
+                Action::Categorize(c) => match crate::remote::category_name(&c) {
                     Some(name) if c.trim().chars().count() <= MAX_NAME => actions.push(Action::Categorize(name)),
                     _ => note(CUT_CATEGORY),
                 },
@@ -198,6 +198,11 @@ pub struct RuleOp {
     /// calls the folder it moves mail to.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub body: Option<RemoteRule>,
+    /// The move of a rule the server says it doesn't let be changed (#566): the server may not
+    /// have it. Its answer is the rule's alone, never the account's, and nothing told after it
+    /// goes before it is answered.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub locked: bool,
     /// For a change with a `body`: the parts of it that are sent, the others being left as the
     /// server has them (none: all of it).
     #[serde(skip_serializing_if = "Vec::is_empty")]

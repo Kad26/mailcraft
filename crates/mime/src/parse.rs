@@ -5,10 +5,10 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use crate::{AUTH_AS, DIRECTIONALITY, MAX_AUTH_AS};
+use crate::{AUTH_AS, DIRECTIONALITY, MAX_AUTH_AS, is_results_aside};
 use crate::{Attachment, FlagStatus, Importance, Message};
 
-use crate::header::{self, Headers, parse_params};
+use crate::header::{self, Headers, Params, parse_params};
 use crate::words::{decode_words, has_words};
 use crate::{address, charset, media, transfer};
 
@@ -111,6 +111,7 @@ pub(crate) fn parse_opening(bytes: &[u8], opaque_limit: usize) -> Message {
     };
     message.body.html = walk.body.html;
     message.attachments = walk.attachments;
+    message.parts_cut = walk.cut;
     message
 }
 
@@ -121,8 +122,19 @@ fn read_headers(headers: &Headers, m: &mut Message) {
     let mut kept_auth_as = 0usize;
     let mut kept_direction = 0usize;
     let mut complete = false;
+    // Whether the field before was an `Authentication-Results` kept in `headers`.
+    let mut after_results = false;
+    // Whether the field before was one the server writes among its results, standing in a run of
+    // them and kept in `headers` (#2706).
+    let mut after_aside = false;
+    // Whether the topmost run of results is over: only it is read as the server's
+    // (`auth_results::own_block`), so a line lost after a result or one of those lines further
+    // down takes nothing from it (#3107 review).
+    let mut first_run_over = false;
     for field in &headers.0 {
         let name = field.name.to_ascii_lowercase();
+        let results = name == "authentication-results";
+        let kept_before = m.headers.len();
         let value = field.value.as_str();
         // What is read into the message, or kept only decoded, is kept as it came too
         // ([`Message::read_header`]): with the fields kept, the header as it came.
@@ -230,6 +242,14 @@ fn read_headers(headers: &Headers, m: &mut Message) {
                 }
             }
         }
+        let kept = m.headers.len() > kept_before;
+        m.results_end_dropped |= after_results && !kept && !first_run_over;
+        m.results_aside_end_dropped |= after_aside && !kept && !first_run_over;
+        let in_run = after_results || after_aside;
+        // A line the server writes among its results keeps the run going (#2706).
+        after_aside = in_run && !results && is_results_aside(&name) && kept;
+        after_results = results && kept;
+        first_run_over |= in_run && !after_results && !after_aside;
     }
     if complete {
         m.flag = FlagStatus::Complete;
@@ -299,6 +319,7 @@ enum Parent {
     Alternative,
     Related,
     Mixed,
+    MixedAlternative,
     Other,
 }
 
@@ -308,6 +329,8 @@ struct Walk {
     body: BodyParts,
     attachments: Vec<Attachment>,
     parts: usize,
+    /// Parts were left unread: past [`MAX_PARTS`], or in a multipart deeper than [`MAX_DEPTH`].
+    cut: bool,
     /// Opaque signed parts opened so far, and the bytes of what they held ([`MAX_OPAQUE`],
     /// [`MAX_OPAQUE_BYTES`]).
     opaque: usize,
@@ -325,8 +348,8 @@ struct BodyParts {
     text: Option<String>,
     html: Option<String>,
     source_html: bool,
-    /// HTML insertion offset, absolute attachment index, and candidate id.
-    mixed_pictures: Vec<(usize, usize, String)>,
+    /// HTML insertion offset and absolute attachment index for the selected rendering.
+    mixed_pictures: Vec<(usize, usize)>,
 }
 
 impl Walk {
@@ -346,10 +369,11 @@ impl Walk {
         // Later explicit ids must also be reserved before any missing id is assigned.
         let mut reserved: HashSet<Vec<u8>> =
             self.attachments.iter().filter(|part| !part.content_id.is_empty()).map(|part| cid_raw_key(&part.content_id)).collect();
-        for (_, index, generated_id) in &self.body.mixed_pictures {
+        // Number only selected pictures, so parsing a signed entity alone yields identical HTML.
+        for (ordinal, (_, index)) in self.body.mixed_pictures.iter().enumerate() {
             let Some(part) = self.attachments.get_mut(*index) else { continue };
             if part.content_id.is_empty() {
-                let mut id = generated_id.clone();
+                let mut id = format!("mailcraft-mixed-{ordinal}@inline.invalid");
                 while !reserved.insert(cid_raw_key(&id)) {
                     id.insert(0, 'x');
                 }
@@ -374,7 +398,7 @@ impl Walk {
         let mut combined = String::new();
         let mut previews = Vec::new();
         let mut cursor = 0;
-        for (at, index, _) in &self.body.mixed_pictures {
+        for (at, index) in &self.body.mixed_pictures {
             let Some(before) = html.get(cursor..*at) else { continue };
             combined.push_str(before);
             cursor = *at;
@@ -397,16 +421,17 @@ impl Walk {
 
     fn part(&mut self, headers: &Headers, body: &[u8], depth: usize, parent: Parent) {
         if self.parts >= MAX_PARTS {
+            self.cut = true;
             return;
         }
         self.parts += 1;
         let content_type = headers.get("content-type").map(parse_params).unwrap_or_default();
-        let declared = Some(content_type.value.as_str()).filter(|t| is_media_type(t));
-        // RFC 2045: a part that doesn't say what it is, is plain text.
-        let media_type = declared.unwrap_or("text/plain");
+        let declared = declared_type(&content_type);
+        let media_type = declared.unwrap_or(UNDECLARED);
 
         if let Some(subtype) = media_type.strip_prefix("multipart/") {
             if depth >= MAX_DEPTH {
+                self.cut = true;
                 return;
             }
             let Some(boundary) = content_type.get("boundary").filter(|b| !b.is_empty()) else {
@@ -417,13 +442,18 @@ impl Walk {
             let kind = match subtype {
                 "alternative" => Parent::Alternative,
                 "related" => Parent::Related,
+                "mixed" if parent == Parent::Alternative => Parent::MixedAlternative,
                 "mixed" => Parent::Mixed,
                 _ => Parent::Other,
             };
+            // One piece more than there is room for says whether any were left out.
+            let room = MAX_PARTS.saturating_sub(self.parts);
+            let pieces = split_multipart(body, boundary, room.saturating_add(1));
+            self.cut |= pieces.len() > room;
             if kind == Parent::Alternative {
-                self.alternative_parts(body, boundary, depth, parent);
+                self.alternative_parts(pieces.into_iter().take(room), depth, parent);
             } else {
-                for piece in split_multipart(body, boundary, MAX_PARTS.saturating_sub(self.parts)) {
+                for piece in pieces.into_iter().take(room) {
                     let (part_headers, part_body) = header::split(piece, false);
                     self.part(&part_headers, part_body, depth + 1, kind);
                 }
@@ -432,15 +462,14 @@ impl Walk {
         }
 
         let disposition = headers.get("content-disposition").map(parse_params).unwrap_or_default();
-        let file_name = disposition.text("filename").or_else(|| content_type.text("name")).filter(|n| !n.is_empty());
+        let file_name = file_name(&content_type, &disposition);
         let attached = disposition.value == "attachment" || file_name.is_some();
         let encoding = headers.get("content-transfer-encoding").map(|e| e.trim().to_ascii_lowercase()).unwrap_or_default();
 
         if !attached && (media_type == "text/plain" || media_type == "text/html") {
             // The line end that closes a message is not part of its text.
             let raw = if depth == 0 { body.strip_suffix(b"\r\n").or_else(|| body.strip_suffix(b"\n")).unwrap_or(body) } else { body };
-            let text = charset::decode(&decode(raw, &encoding), content_type.get("charset").unwrap_or(""));
-            let text = charset::unix_lines(text.trim_start_matches('\u{feff}'));
+            let text = shown_text(&decode(raw, &encoding), &content_type);
             if media_type == "text/html" {
                 self.add_html(text)
             } else {
@@ -459,19 +488,28 @@ impl Walk {
             Some(t) => t.to_string(),
             None => media::media_type_for(file_name.as_deref().unwrap_or("")).to_string(),
         };
-        let name = file_name.unwrap_or_else(|| media::default_name(&mime));
-        let inline = disposition.value == "inline" || (!content_id.is_empty() && parent == Parent::Related);
         let data = Arc::new(decode(body, &encoding));
+        // An attached message with no name of its own goes by its subject (#3112), as Outlook
+        // shows one: several `message.eml` say nothing of what they are.
+        let name = match file_name {
+            Some(name) => name,
+            None if media::is_message_type(&mime) => message_file_name(&data).unwrap_or_else(|| media::default_name(&mime)),
+            None => media::default_name(&mime),
+        };
+        let inline = disposition.value == "inline" || (!content_id.is_empty() && parent == Parent::Related);
         // RFC 2046's mixed parts are displayed in order. Apple Mail also uses this
         // form for inline pictures between text parts, without an HTML img element.
         // Only an explicitly inline, locally carried picture becomes body content.
-        if parent == Parent::Mixed && disposition.value == "inline" && supported_picture(&data) {
+        if matches!(parent, Parent::Mixed | Parent::MixedAlternative) && disposition.value == "inline" && supported_picture(&data) {
             let body = self.body.html.get_or_insert_with(|| self.body.text.as_deref().map(mailcraft_html::from_text).unwrap_or_default());
-            self.body.mixed_pictures.push((body.len(), self.attachments.len(), format!("mailcraft-mixed-{}@inline.invalid", self.parts)));
+            self.body.mixed_pictures.push((body.len(), self.attachments.len()));
         }
         // A TNEF stream (`winmail.dat`): the files Outlook wrapped in it come first, then the
         // stream itself, which keeps what of it isn't read here.
-        let tnef_type = matches!(mime.as_str(), "application/ms-tnef" | "application/vnd.ms-tnef") || name.eq_ignore_ascii_case("winmail.dat");
+        // (Never a signature's part, whatever it is called: files taken out of it would be shown as
+        // the message's, and nobody signed them, GHSA-fq73-px8r-vrp4.)
+        let tnef_type = matches!(mime.as_str(), "application/ms-tnef" | "application/vnd.ms-tnef")
+            || (name.eq_ignore_ascii_case("winmail.dat") && !crate::signed::is_signature_type(&mime));
         // Only a stream that reads takes the one place: a broken one before it (a version that
         // can't be read) doesn't keep a good one shut.
         if tnef_type && self.tnef < MAX_TNEF && data.len() <= MAX_TNEF_BYTES && mailcraft_tnef::is_tnef(&data) && self.open_tnef(&data) {
@@ -537,12 +575,12 @@ impl Walk {
     }
 
     /// Parse candidates with independent body state; only files and hostile-input caps are shared.
-    fn alternative_parts(&mut self, body: &[u8], boundary: &str, depth: usize, parent: Parent) {
+    fn alternative_parts<'a>(&mut self, pieces: impl Iterator<Item = &'a [u8]>, depth: usize, parent: Parent) {
         let outer = std::mem::take(&mut self.body);
         let mut plain = None;
         let mut preferred = None;
         let mut fallback = None;
-        for piece in split_multipart(body, boundary, MAX_PARTS.saturating_sub(self.parts)) {
+        for piece in pieces {
             let (headers, body) = header::split(piece, false);
             self.part(&headers, body, depth + 1, Parent::Alternative);
             let mut candidate = std::mem::take(&mut self.body);
@@ -575,7 +613,7 @@ impl Walk {
                 let source_html = self.body.source_html || selected.source_html;
                 self.add_html(html);
                 self.body.source_html = source_html;
-                self.body.mixed_pictures.extend(selected.mixed_pictures.into_iter().map(|(at, index, id)| (offset.saturating_add(at), index, id)));
+                self.body.mixed_pictures.extend(selected.mixed_pictures.into_iter().map(|(at, index)| (offset.saturating_add(at), index)));
             }
         } else if let Some(text) = plain {
             self.add_text(text, parent);
@@ -585,10 +623,9 @@ impl Walk {
     fn add_text(&mut self, text: String, parent: Parent) {
         match &mut self.body.text {
             None => {
-                // A first plain version does not extend sender HTML, including one
-                // nested in a related resource. Only synthesized picture HTML needs it.
-                if matches!(parent, Parent::Mixed | Parent::Related)
-                    && !self.body.source_html
+                // A trailing mixed part belongs in the selected HTML alternative, even
+                // when a different candidate already supplied the plain rendering.
+                if (parent == Parent::MixedAlternative || (matches!(parent, Parent::Mixed | Parent::Related) && !self.body.source_html))
                     && let Some(html) = &mut self.body.html
                 {
                     html.push_str(&mailcraft_html::from_text(&text));
@@ -622,8 +659,27 @@ impl Walk {
     }
 }
 
+/// What a part that doesn't say what it is, is (RFC 2045 §5.2).
+const UNDECLARED: &str = "text/plain";
+
+/// The media type a part says it is of, when it says one.
+fn declared_type(content_type: &Params) -> Option<&str> {
+    Some(content_type.value.as_str()).filter(|t| is_media_type(t))
+}
+
+/// The name of the file a part is sent as, when it is given one.
+fn file_name(content_type: &Params, disposition: &Params) -> Option<String> {
+    disposition.text("filename").or_else(|| content_type.text("name")).filter(|n| !n.is_empty())
+}
+
+/// The bytes of a text part, its transfer encoding undone, as the text that is shown.
+fn shown_text(bytes: &[u8], content_type: &Params) -> String {
+    let text = charset::decode(bytes, content_type.get("charset").unwrap_or(""));
+    charset::unix_lines(text.trim_start_matches('\u{feff}'))
+}
+
 /// `type/subtype`, both there.
-fn is_media_type(t: &str) -> bool {
+pub(crate) fn is_media_type(t: &str) -> bool {
     t.split_once('/').is_some_and(|(kind, sub)| !kind.is_empty() && !sub.is_empty() && !sub.contains('/'))
 }
 
@@ -725,6 +781,26 @@ pub(crate) fn split_multipart_closed<'a>(body: &'a [u8], boundary: &str, max: us
         parts.push(body.get(from..).unwrap_or_default());
     }
     (parts, false)
+}
+
+/// Most characters of a subject kept in the name of an attached message, as a message's file is
+/// named when it is saved.
+const MAX_SUBJECT_NAME: usize = 80;
+/// Most bytes of an attached message looked through for its header.
+const MAX_SUBJECT_HEAD: usize = 256 * 1024;
+
+/// The name of an attached message (`bytes`, a whole message) as a file: its subject, decoded,
+/// without control characters and at most [`MAX_SUBJECT_NAME`] characters, then `.eml` (#3112).
+/// `None` when nothing of the subject is left. The name is the sender's text like any other: it
+/// is made safe where it is shown and written.
+pub fn message_file_name(bytes: &[u8]) -> Option<String> {
+    let head = bytes.get(..bytes.len().min(MAX_SUBJECT_HEAD)).unwrap_or_default();
+    let (headers, _) = header::split(head, false);
+    let subject = decode_words(headers.get("subject")?);
+    let kept: String = subject.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let kept: String = kept.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(MAX_SUBJECT_NAME).collect();
+    let kept = kept.trim();
+    (!kept.is_empty()).then(|| format!("{kept}.eml"))
 }
 
 #[cfg(test)]

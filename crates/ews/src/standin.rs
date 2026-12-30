@@ -16,7 +16,8 @@
 //!   not fit its schema.
 //! - **The operations.** `GetFolder` (a `FolderShape` of a `BaseShape`, and `FolderIds` of
 //!   `DistinguishedFolderId` and `FolderId`), and `ResolveNames` over an address list of its
-//!   own ([`State::directory`], `crate::standin_directory`). Any operation that would change something is
+//!   own ([`State::directory`], `crate::standin_directory`), and the automatic replies'
+//!   `GetUserOofSettings` and `SetUserOofSettings` ([`State::oof`], `crate::standin_oof`). Any operation that would change something is
 //!   noted ([`State::writes`]) and refused: nothing a client of this crate does before it has
 //!   the owner's say may ever be one.
 //! - **Refusals.** An organisation that doesn't allow the service answers 403 with an
@@ -185,6 +186,9 @@ pub struct State {
     /// Every sync state carries this: raising it makes the server not know any it gave before
     /// (`ErrorInvalidSyncStateData`).
     pub epoch: u32,
+    /// Every answer to a synchronisation gives a sync state that was never given before, also when
+    /// nothing changed, as Exchange 2019 does; the older ones are still answered.
+    pub fresh_states: bool,
     /// The server doesn't know the properties `item:Preview` and `item:Flag`
     /// (`ErrorInvalidPropertyRequest`).
     pub lacks_preview: bool,
@@ -251,9 +255,18 @@ pub struct State {
     /// `GetItem` answers these items with `ErrorItemNotFound`, as when they went between the
     /// listing and the question.
     pub gone_from_get_item: Vec<String>,
+    /// `GetItem` answers these items with `ErrorAccessDenied`, each by itself: an item the server
+    /// always refuses, the others asked with it answered.
+    pub refused_in_get_item: Vec<String>,
     /// The server's `SyncFolderItems` takes the recipients in the shape it is asked for and answers
     /// without them, as Exchange 2013 to 2019 do (#1151); `GetItem` gives them.
     pub omits_recipients: bool,
+    /// The server's `Default` shape brings no read state: it comes only when the read state is
+    /// named (measured on one server, #1783). An ask that doesn't name it answers without it.
+    pub omits_read_in_default: bool,
+    /// The server's `SyncFolderItems` leaves each item's `ItemId` out unless it is asked for the
+    /// `IdOnly` shape with nothing else, as Zimbra's EWS does; `GetItem` gives the items whole.
+    pub zimbra_ids: bool,
     /// The versions every request asked for, in order.
     pub versions: Vec<String>,
     /// The organisation's address list, for `ResolveNames` (#1262) and its Offline Address Book
@@ -261,6 +274,9 @@ pub struct State {
     pub directory: Vec<crate::standin_directory::Person>,
     /// How the Offline Address Book is published ([`crate::standin_oab`]).
     pub oab: crate::standin_oab::Publishing,
+    /// The mailbox's automatic replies (#2110), for `GetUserOofSettings` and `SetUserOofSettings`
+    /// (`crate::standin_oof`).
+    pub oof: crate::standin_oof::Oof,
 }
 
 impl Default for State {
@@ -329,6 +345,7 @@ impl Default for State {
             folder_log: Vec::new(),
             item_log: Vec::new(),
             epoch: 0,
+            fresh_states: false,
             lacks_preview: false,
             lacks_conversation: false,
             busy_get_item: false,
@@ -351,10 +368,14 @@ impl Default for State {
             lists_no_recipients: false,
             refuses_get_item: false,
             gone_from_get_item: Vec::new(),
+            refused_in_get_item: Vec::new(),
             omits_recipients: false,
+            omits_read_in_default: false,
+            zimbra_ids: false,
             versions: Vec::new(),
             directory: Vec::new(),
             oab: crate::standin_oab::Publishing::default(),
+            oof: crate::standin_oof::Oof::default(),
         }
     }
 }
@@ -554,6 +575,10 @@ impl State {
             } else {
                 ("ErrorServerBusy", "")
             };
+            // (The automatic replies' operations answer one message by itself, under their own name.)
+            if let Some(op) = name.strip_suffix("Request").filter(|_| crate::standin_oof::HANDLED.contains(&name.as_str())) {
+                return Ok((200, code.into(), crate::standin_oof::busy_answer(op, code, inner, self.busy.1)));
+            }
             let message = format!(
                 "<m:{name}ResponseMessage ResponseClass=\"Error\"><m:MessageText>The server cannot service this request right now.</m:MessageText>\
                  <m:ResponseCode>{code}</m:ResponseCode><m:DescriptiveLinkKey>0</m:DescriptiveLinkKey>\
@@ -574,6 +599,11 @@ impl State {
             "GetItem" => self.get_item(operation),
             "GetUserConfiguration" => self.get_user_configuration(operation),
             "ResolveNames" => self.resolve_names(operation),
+            "GetUserOofSettingsRequest" => self.oof("GetUserOofSettingsRequest", operation),
+            "SetUserOofSettingsRequest" => {
+                self.writes.push("SetUserOofSettings".to_owned());
+                self.oof("SetUserOofSettingsRequest", operation)
+            }
             name if crate::standin_write::HANDLED.contains(&name) => {
                 self.writes.push(name.to_owned());
                 self.write(name, operation)
@@ -765,17 +795,23 @@ impl State {
             return Err(invalid("BaseShape is IdOnly, Default or AllProperties"));
         }
         let added = inside.get(1).copied().flatten();
+        // (The folder above comes only when it is asked for, as in the folder list.)
+        let mut with_parent = base == "AllProperties";
         if let Some(additional) = added {
             Check::is(additional, TYPES, "AdditionalProperties", &[])?;
             Check::no_text(additional)?;
             for field in &additional.children {
                 Check::is(field, TYPES, "FieldURI", &["FieldURI"])?;
                 Check::no_children(field)?;
-                if !matches!(Check::attribute(field, "FieldURI")?, "folder:FolderClass" | "folder:EffectiveRights") {
-                    return Err(Refusal {
-                        code: "ErrorInvalidPropertyRequest",
-                        why: "this stand-in answers the folder class and rights only".into(),
-                    });
+                match Check::attribute(field, "FieldURI")? {
+                    "folder:FolderClass" | "folder:EffectiveRights" => {}
+                    "folder:ParentFolderId" => with_parent = true,
+                    _ => {
+                        return Err(Refusal {
+                            code: "ErrorInvalidPropertyRequest",
+                            why: "this stand-in answers the folder class, rights and parent only".into(),
+                        });
+                    }
                 }
             }
         }
@@ -787,6 +823,9 @@ impl State {
                 Some(folder) => {
                     let id = if self.hostile == Some(Hostile::BadId) { "x".repeat(2_000) } else { folder.id.clone() };
                     let mut xml = format!("<t:Folder><t:FolderId Id=\"{}\" ChangeKey=\"AQAAAA==\"/>", escape(&id));
+                    if with_parent && !folder.parent.is_empty() {
+                        xml.push_str(&format!("<t:ParentFolderId Id=\"{}\" ChangeKey=\"AQAAAA==\"/>", escape(&folder.parent)));
+                    }
                     if base != "IdOnly" {
                         xml.push_str(&format!(
                             "<t:DisplayName>{}</t:DisplayName><t:TotalCount>{}</t:TotalCount><t:ChildFolderCount>0</t:ChildFolderCount><t:UnreadCount>{}</t:UnreadCount>\
@@ -868,7 +907,7 @@ impl State {
     }
 }
 
-fn envelope(body: &str) -> String {
+pub(crate) fn envelope(body: &str) -> String {
     format!(
         "<?xml version=\"1.0\" encoding=\"utf-8\"?><s:Envelope xmlns:s=\"{SOAP}\"><s:Header>\
          <h:ServerVersionInfo MajorVersion=\"15\" MinorVersion=\"20\" MajorBuildNumber=\"9000\" MinorBuildNumber=\"10\" Version=\"V2018_01_08\" xmlns:h=\"{TYPES}\"/>\

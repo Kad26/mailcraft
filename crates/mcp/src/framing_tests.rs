@@ -154,6 +154,8 @@ fn fixture() -> Fixture {
             region: marked("region"),
             postal_code: marked("postalCode"),
             country: marked("country"),
+            key: marked("key"),
+            read_as: marked("readAs"),
         }],
         websites: vec![format!("https://example.org/{}", marked("website"))],
         notes: marked("notes"),
@@ -233,7 +235,7 @@ fn bare_marks(v: &Value, path: &str, out: &mut Vec<String>) {
 fn params(f: &Fixture, id: &str) -> Value {
     let (m, e, c, t) = (f.message, f.event, f.contact, f.task);
     match id {
-        "mail.get" | "mail.viewSource" | "mail.findFromSender" => json!({"id": m}),
+        "mail.get" | "mail.viewSource" | "mail.details" | "mail.findFromSender" => json!({"id": m}),
         "mail.list" => json!({"folder": f.session.mailbox.message(m).map(|x| x.folder), "query": "", "limit": 500}),
         "mail.findRelated" => json!({}),
         // A new item made of the message (#873); the task and contact forms are run in the test.
@@ -276,6 +278,7 @@ fn params(f: &Fixture, id: &str) -> Value {
 const REACHED: &[&str] = &[
     "mail.get",
     "mail.viewSource",
+    "mail.details",
     "mail.itemFromMessage",
     "mail.list",
     "mail.findRelated",
@@ -934,6 +937,8 @@ const WRITTEN_PARAMS: &[&str] = &[
     "clientId",
     "provider", // GOA provider identifier, checked by account.add.
     "tenant",
+    "scopes",
+    "baseScopes",
     "session",
     "remember",
     "showAs",
@@ -959,6 +964,9 @@ const WRITTEN_PARAMS: &[&str] = &[
     "failure",
     "removed",
     "unknown",
+    "copies",
+    // (`account.senderAddresses`: framed as every such answer is.)
+    "told",
     // `compose.sign`'s answer: the label of the key the account signs with (#30). The key itself
     // is chosen only in the window (`account.setSigning` is never an agent's).
     "key",
@@ -977,7 +985,11 @@ fn every_param_that_takes_text_is_reviewed() {
             let key = &after[..end];
             let tail = after[end + 1..].trim_start_matches('?').trim_start_matches(':').trim_start();
             let text = tail.starts_with("string") || tail.starts_with("[string");
-            let reviewed = crate::tools::NAMING_PARAMS.contains(&key) || WRITTEN_PARAMS.contains(&key);
+            // Fetch keys and server errors arrive from the host, behind the Never gate.
+            let imap_fetch_result = spec.id == "sync.applyImapFetch"
+                && matches!(key, "missing" | "failed" | "errors")
+                && matches!(mailcraft_engine::agent::access(spec.id), Some(mailcraft_engine::agent::Access::Never));
+            let reviewed = crate::tools::NAMING_PARAMS.contains(&key) || WRITTEN_PARAMS.contains(&key) || imap_fetch_result;
             if !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric()) && text && !reviewed {
                 unreviewed.insert(format!("{key} ({})", spec.id));
             }

@@ -16,6 +16,7 @@ fn the_readers_limits_are_the_models() {
     assert_eq!(mailcraft_mime::AUTH_AS, auth_results::AUTH_AS);
     assert_eq!(mailcraft_mime::DIRECTIONALITY, auth_results::DIRECTIONALITY);
     assert_eq!(mailcraft_mime::MAX_AUTH_AS, auth_results::MAX_AUTH_AS);
+    assert_eq!(mailcraft_mime::RESULTS_ASIDE, mailcraft_model::headers::RESULTS_ASIDE);
     assert_eq!(mailcraft_mime::MAX_ORIGINAL, mailcraft_model::MAX_ORIGINAL);
     assert_eq!(mailcraft_mime::MAX_ARMOUR_SCAN, mailcraft_model::protected::MAX_ARMOUR_SCAN);
     assert_eq!(mailcraft_mime::MAX_READ_HEADER, mailcraft_model::MAX_READ_HEADER);
@@ -67,6 +68,8 @@ fn what_the_format_carries_goes_both_ways() {
         headers_cut: true,
         fresh_stamps: true,
         hops_kept: true,
+        results_ends_kept: true,
+        results_asides_kept: true,
         original: Original::new(b"Content-Type: multipart/signed\r\n\r\n".to_vec()),
         ..Message::default()
     };
@@ -160,5 +163,29 @@ fn original_html_picture_stays_inline_and_older_attachment_records_default_to_no
     let wire = b"Content-Type: multipart/mixed; boundary=m\r\n\r\n--m\r\nContent-Type: text/html\r\n\r\n<img src=\"cid:photo\">\r\n--m\r\nContent-Type: image/png\r\nContent-Disposition: inline; filename=photo.png\r\nContent-ID: <photo>\r\nContent-Transfer-Encoding: base64\r\n\r\niVBORw0KGgo=\r\n--m--\r\n";
     let m = parse(wire);
     assert!(!m.attachments[0].body_preview);
+    assert!(!m.has_attachments());
     assert_eq!(m.listed_attachments().count(), 0);
+}
+
+/// #3139: the mark that parts were left unread goes into the model's message and back.
+#[test]
+fn the_parts_cut_mark_goes_both_ways() {
+    let mut text = String::from("Content-Type: multipart/mixed; boundary=w\r\n\r\n");
+    for i in 0..1100 {
+        text.push_str(&format!("--w\r\nContent-Type: text/plain; name=p{i}.txt\r\nContent-Disposition: attachment\r\n\r\nx\r\n"));
+    }
+    text.push_str("--w--\r\n");
+    let m = parse(text.as_bytes());
+    assert!(m.parts_cut && m.attachments.len() < 1100);
+    assert!(from_model(&m).parts_cut);
+    assert!(!parse(b"Subject: a\r\n\r\nbody").parts_cut);
+}
+
+#[test]
+fn a_mixed_picture_keeps_the_paperclip_for_search_and_rules() {
+    let wire = b"Content-Type: multipart/mixed; boundary=m\r\n\r\n--m\r\nContent-Type: text/plain\r\n\r\nPhoto\r\n--m\r\nContent-Type: image/png\r\nContent-Disposition: inline; filename=photo.png\r\nContent-Transfer-Encoding: base64\r\n\r\niVBORw0KGgo=\r\n--m--\r\n";
+    let m = parse(wire);
+    assert!(m.attachments[0].body_preview);
+    assert!(m.has_attachments());
+    assert_eq!(m.listed_attachments().count(), 1);
 }

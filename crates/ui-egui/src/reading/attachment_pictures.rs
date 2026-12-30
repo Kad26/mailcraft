@@ -9,8 +9,8 @@
 //! to fit; a double-click opens it and its `▾` menu is the chip's. Everything else stays a chip.
 //!
 //! The bytes are hostile, as every attachment's: whether a file is a picture is told by its
-//! bytes alone ([`images::probe`], within the reading pane's caps, never by its name or its
-//! declared type), and it is decoded by [`images::decode`] with the same caps, off the window's
+//! bytes alone ([`images::probe_raster`], within the reading pane's caps, never by its name or its
+//! declared type), and it is decoded by [`images::decode_raster`] with the same caps, off the window's
 //! thread (one at a time), into a small texture. Mail in Junk E-mail is shown by names only. Only
 //! the first [`MAX_PREVIEWS`] files of a message whose type or name says they may be pictures
 //! are looked at, so that a message with a thousand attachments costs no more a frame than one
@@ -50,6 +50,9 @@ const MIN_WIDTH: f32 = 120.0;
 /// Room round the picture, and the height of the name and size under it.
 const PAD: f32 = 6.0;
 const CAPTION: f32 = 32.0;
+
+/// The height of a picture's tile: its picture's room, with its name and size under it.
+pub const TILE_H: f32 = PAD + BOX.y + CAPTION;
 
 /// Whether an attachment may be a picture that is shown, by what the message says of it: its
 /// declared type, or for a file of no particular type its name. Only to choose which files kept
@@ -204,12 +207,14 @@ fn bring_in(app: &mut MailApp, ctx: &egui::Context, m: &Message, files: &[(usize
 }
 
 /// An attachment that is a picture of `size` pixels, as a small picture with its name and size
-/// under it; its `▾` and what a double-click does are the chip's.
-pub(super) fn tile(app: &mut MailApp, ui: &mut Ui, m: &Message, index: usize, a: &Attachment, size: [u32; 2], t: &Tokens) {
+/// under it; its `▾` and what a double-click does are the chip's (`held`: the window that holds
+/// `m` when it is a message file shown there, #3112).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn tile(app: &mut MailApp, ui: &mut Ui, m: &Message, held: Option<u64>, index: usize, a: &Attachment, size: [u32; 2], t: &Tokens) {
     let shown = mailcraft_engine::opening::file_name(&a.name);
     let picture = fit(size, BOX);
     let inner = picture.x.max(MIN_WIDTH);
-    let tile = vec2(inner + 2.0 * PAD + crate::ribbon::DROP_W, PAD + BOX.y + CAPTION);
+    let tile = vec2(inner + 2.0 * PAD + crate::ribbon::DROP_W, TILE_H);
     // The texture is made for the size it is shown at, in pixels.
     let ppp = ui.ctx().pixels_per_point().clamp(1.0, 4.0);
     let max_side = u32::try_from(ui.ctx().input(|i| i.max_texture_side)).unwrap_or(images::MAX_TEXTURE_SIDE).min(images::MAX_TEXTURE_SIDE);
@@ -221,7 +226,7 @@ pub(super) fn tile(app: &mut MailApp, ui: &mut Ui, m: &Message, index: usize, a:
         thumbs.texture(ui.ctx(), &a.data, wanted)
     };
     let size_label = mailcraft_model::size_label_in(crate::i18n::current(), a.size() as u64);
-    super::file_item(app, ui, m, index, &shown, tile, t, |painter, main| {
+    super::file_item(app, ui, m, held, index, &shown, tile, t, |painter, main| {
         let room = Rect::from_min_size(main.min + vec2(PAD, PAD), vec2(main.width() - 2.0 * PAD, BOX.y));
         let at = Rect::from_center_size(room.center(), picture);
         match &texture {
@@ -334,7 +339,7 @@ impl Thumbs {
                         // Everything kept is on screen now: this one is a chip.
                         drop(self.entries.swap_remove(oldest?));
                     }
-                    let size = images::probe(data);
+                    let size = images::probe_raster(data);
                     self.entries.push(Thumb { data: Arc::downgrade(data), size, state: State::Waiting, used: frame });
                     self.entries.len() - 1
                 }
@@ -408,7 +413,7 @@ impl Thumbs {
         }
         // Here: in the browser, in a test, or when no thread could be started.
         self.decoded_in = Some(frame);
-        let image = images::decode(data, max_side, max_width);
+        let image = images::decode_raster(data, max_side, max_width);
         let entry = self.entry(data, frame)?;
         entry.state = match image {
             Some(image) => State::Ready(ctx.load_texture("mailcraft-attachment-picture", image, egui::TextureOptions::LINEAR)),
@@ -442,7 +447,7 @@ impl Thumbs {
         let bytes = data.clone();
         let repaint = ctx.clone();
         let job = std::thread::Builder::new().name("attachment-picture".into()).spawn(move || {
-            let _ = send.send(images::decode(&bytes, max_side, max_width));
+            let _ = send.send(images::decode_raster(&bytes, max_side, max_width));
             repaint.request_repaint();
         });
         match job {

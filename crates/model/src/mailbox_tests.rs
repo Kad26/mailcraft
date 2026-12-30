@@ -130,12 +130,15 @@ fn an_unfetched_message_cannot_be_copied_to_another_account() {
         mb.message_mut(m).unwrap().unfetched = false;
         assert!(mb.copy_message(m, target).is_ok(), "{kind:?}");
     }
-    // IMAP has no thinned window: its unfetched flag is not set by thinning, and an unfetched
-    // copy to a local folder was allowed before and stays allowed (the copy is queued for its
-    // server when it can be).
+    // An IMAP account's preview is refused too, here and in its own account (#653): the copy,
+    // which its server isn't told of, would stay a preview for good. Whole, it copies.
     let imap = mb.add_account(Account { email: "ada@imap.example".into(), kind: AccountKind::Imap, ..Default::default() });
     let inbox = mb.folder_of_kind(imap, FolderKind::Inbox).unwrap();
     let m = mb.add_message(Message { unfetched: true, ..mail(inbox, "Held", 1) }).unwrap();
+    let held = mb.count(target);
+    assert!(mb.copy_message(m, target).is_err());
+    assert_eq!(mb.count(target), held);
+    mb.message_mut(m).unwrap().unfetched = false;
     assert!(mb.copy_message(m, target).is_ok());
 }
 
@@ -287,6 +290,19 @@ fn a_mailbox_round_trips_as_json() {
     assert!(!back.messages.contains_key(&fresh) && back.folder(fresh).is_none());
 }
 
+/// Its pictures would be asked of a server it hasn't got (#1524).
+#[test]
+fn only_a_jmap_account_keeps_the_word_that_its_server_stores_mail_encrypted() {
+    let mut mb = Mailbox::with_local_account("Ada", "ada@example.org");
+    let account = mb.accounts[0].id;
+    for (kind, keeps) in [(AccountKind::Jmap, true), (AccountKind::Unknown, true), (AccountKind::Imap, false), (AccountKind::Local, false)] {
+        let a = mb.account_mut(account).unwrap();
+        (a.kind, a.encrypted_bodies) = (kind, true);
+        mb.repair();
+        assert_eq!(mb.account(account).unwrap().encrypted_bodies, keeps, "{kind:?}");
+    }
+}
+
 #[test]
 fn repair_fixes_a_hostile_file() {
     let json = r#"{
@@ -406,10 +422,13 @@ fn deleting_mail_the_server_has_waits_to_be_pushed() {
     assert_eq!(mb.pending, [Pending::Move { account, message: a, from: "INBOX".into(), uid: 44, synced: Some(unread(44)), to: deleted }]);
     // And then for good, before the server heard of the move: deleted where the server has it.
     assert_eq!(mb.delete_message(a), Ok(true));
-    assert_eq!(mb.pending, [Pending::Delete { account, from: "INBOX".into(), uid: 44, message_id: String::new(), seen: None }]);
+    assert_eq!(mb.pending, [Pending::Delete { account, from: "INBOX".into(), uid: 44, message_id: String::new(), seen: None, original: false }]);
     // For good straight away.
     mb.remove_message(b).unwrap();
-    assert_eq!(mb.pending.last(), Some(&Pending::Delete { account, from: "INBOX".into(), uid: 45, message_id: String::new(), seen: None }));
+    assert_eq!(
+        mb.pending.last(),
+        Some(&Pending::Delete { account, from: "INBOX".into(), uid: 45, message_id: String::new(), seen: None, original: false })
+    );
     // What a synchronisation takes out because the server no longer has it is not told back.
     mb.forget_message(c).unwrap();
     // A message that was never on the server is nobody's business.
@@ -587,8 +606,8 @@ fn repair_drops_nonsense_about_the_server() {
         mb.pending,
         [
             Pending::Move { account: 1, message: 16, from: "INBOX".into(), uid: 40, synced: None, to: 6 },
-            Pending::Delete { account: 1, from: "INBOX".into(), uid: 50, message_id: String::new(), seen: None },
-            Pending::Delete { account: 2, from: "INBOX".into(), uid: 53, message_id: String::new(), seen: None },
+            Pending::Delete { account: 1, from: "INBOX".into(), uid: 50, message_id: String::new(), seen: None, original: false },
+            Pending::Delete { account: 2, from: "INBOX".into(), uid: 53, message_id: String::new(), seen: None, original: false },
         ]
     );
     assert!(mb.repair().is_empty(), "{:?}", mb.clone().repair());
@@ -627,12 +646,14 @@ fn a_change_waiting_for_a_mailbox_numbered_anew_is_kept_when_it_can_be_found_aga
     let inbox = mb.inbox().unwrap();
     mb.folder_mut(inbox).unwrap().remote = "INBOX".into();
     let seen = MailIdentity { date: 1_700_000_000, from: "a@mail.example".into(), subject: "Hi".into(), people: vec!["b@mail.example".into()] };
-    let waiting = Pending::Delete { account, from: "INBOX".into(), uid: 0, message_id: "gone@mail.example".into(), seen: Some(seen) };
+    let waiting =
+        Pending::Delete { account, from: "INBOX".into(), uid: 0, message_id: "gone@mail.example".into(), seen: Some(seen), original: false };
     let saved = serde_json::to_value(&waiting).unwrap();
     assert_eq!(saved["delete"]["messageId"], "gone@mail.example");
     assert_eq!(serde_json::from_value::<Pending>(saved).unwrap(), waiting);
     // Without a Message-ID it could never be found again: the repair lets it go.
-    mb.pending = vec![waiting.clone(), Pending::Delete { account, from: "INBOX".into(), uid: 0, message_id: String::new(), seen: None }];
+    mb.pending =
+        vec![waiting.clone(), Pending::Delete { account, from: "INBOX".into(), uid: 0, message_id: String::new(), seen: None, original: false }];
     let fixed = mb.repair();
     assert!(fixed.iter().any(|line| line.contains("waiting for the mail server")), "{fixed:?}");
     assert_eq!(mb.pending, [waiting]);
@@ -645,7 +666,8 @@ fn a_change_waiting_for_a_copy_in_a_folder_that_is_gone_is_let_go_by_the_repair(
     mb.folder_mut(inbox).unwrap().remote = "INBOX".into();
     let seen = MailIdentity { date: 1_700_000_000, from: "a@mail.example".into(), subject: "Hi".into(), people: vec!["b@mail.example".into()] };
     // Waits for its copy in "Projects", which no folder follows (any more).
-    mb.pending = vec![Pending::Delete { account, from: "Projects".into(), uid: 0, message_id: "gone@mail.example".into(), seen: Some(seen) }];
+    mb.pending =
+        vec![Pending::Delete { account, from: "Projects".into(), uid: 0, message_id: "gone@mail.example".into(), seen: Some(seen), original: false }];
     mb.repair();
     assert!(mb.pending.is_empty(), "{:?}", mb.pending);
 }
@@ -918,8 +940,13 @@ fn a_file_from_before_the_jmap_setting_reads_and_writes_as_it_was() {
         assert_eq!(serde_json::to_string(&read).unwrap(), written);
     }
 
-    let oauth =
-        OAuth { provider: OAuthProvider::Microsoft, client_id: "app-id".into(), tenant: "organizations".into(), directory: Directory::Organisation };
+    let oauth = OAuth {
+        provider: OAuthProvider::Microsoft,
+        client_id: "app-id".into(),
+        tenant: "organizations".into(),
+        directory: Directory::Organisation,
+        ..Default::default()
+    };
     let microsoft = Account {
         id: 2,
         name: "Noor".into(),
@@ -953,7 +980,7 @@ fn a_file_from_before_the_jmap_setting_reads_and_writes_as_it_was() {
     let server = ServerMessage {
         id: "AAkA".into(),
         folder: "F1".into(),
-        read: true,
+        read: Some(true),
         flag: FlagStatus::Flagged,
         categories: vec!["Red".into()],
         importance: Importance::High,
@@ -976,7 +1003,7 @@ fn a_file_from_before_the_jmap_setting_reads_and_writes_as_it_was() {
     };
     as_it_was(
         &plain,
-        r#"{"id":5,"account":2,"folder":9,"messageId":"","from":{"email":""},"to":[],"subject":"","date":0,"received":0,"body":{"text":""},"read":false,"flag":"none","importance":"normal","answered":false,"forwarded":false,"draft":false,"pinned":false,"server":{"id":"AAkB","folder":"F1","read":false,"flag":"none","importance":"normal"}}"#,
+        r#"{"id":5,"account":2,"folder":9,"messageId":"","from":{"email":""},"to":[],"subject":"","date":0,"received":0,"body":{"text":""},"read":false,"flag":"none","importance":"normal","answered":false,"forwarded":false,"draft":false,"pinned":false,"server":{"id":"AAkB","folder":"F1","flag":"none","importance":"normal"}}"#,
     );
     let folder = Folder {
         id: 9,
@@ -1203,7 +1230,7 @@ fn repair_cleans_names_and_caps_categories() {
     mb.folders.push(Folder { id: 900, account, name: "  Bad\u{7}\nname  ".into(), ..Default::default() });
     mb.categories = (0..MAX_CATEGORIES + 50).map(|i| Category { name: format!("c{i}"), ..Default::default() }).collect();
     mb.repair();
-    assert_eq!(mb.folder(900).map(|f| f.name.as_str()), Some("Badname"));
+    assert_eq!(mb.folder(900).map(|f| f.name.as_str()), Some("Bad name"));
     assert_eq!(mb.categories.len(), MAX_CATEGORIES);
 }
 
@@ -1448,4 +1475,38 @@ fn a_wrongly_typed_saved_search_is_skipped_and_the_mailbox_still_opens() {
     let opened = from_json(value.to_string().as_bytes(), usize::MAX).expect("one bad saved search must not stop the mailbox opening");
     assert_eq!(opened.search_favorites.len(), 1);
     assert_eq!(opened.search_favorites[0].name, "Ada");
+}
+
+#[test]
+fn an_outgoing_server_with_its_own_sign_in_uses_its_own_name() {
+    let mut a = Account { email: "ada@example.org".into(), username: "ada".into(), ..Default::default() };
+    assert_eq!(a.outgoing_login(), "ada");
+    a.outgoing_own_sign_in = true;
+    assert_eq!(a.outgoing_login(), "ada", "no name of its own: the incoming one");
+    a.outgoing_username = " ada@relay.example ".into();
+    assert_eq!(a.outgoing_login(), "ada@relay.example");
+    a.outgoing_own_sign_in = false;
+    assert_eq!(a.outgoing_login(), "ada", "the choice is off");
+}
+
+#[test]
+fn outgoing_sign_in_details_are_kept_and_old_files_open_without_them() {
+    let old: Account = serde_json::from_str(r#"{"email":"ada@example.org","username":"ada"}"#).unwrap();
+    assert!(!old.outgoing_own_sign_in);
+    assert!(old.outgoing_username.is_empty());
+    assert_eq!(old.outgoing_login(), "ada");
+
+    let a = Account {
+        email: "ada@example.org".into(),
+        username: "ada".into(),
+        outgoing_own_sign_in: true,
+        outgoing_username: "relay@example.org".into(),
+        ..Default::default()
+    };
+    let written = serde_json::to_string(&a).unwrap();
+    assert!(written.contains("\"outgoingOwnSignIn\":true"));
+    assert!(written.contains("\"outgoingUsername\":\"relay@example.org\""));
+    let back: Account = serde_json::from_str(&written).unwrap();
+    assert_eq!(back.outgoing_username, "relay@example.org");
+    assert!(back.outgoing_own_sign_in);
 }

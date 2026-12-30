@@ -30,8 +30,9 @@
 
 use aes::cipher::block_padding::Pkcs7;
 use aes::cipher::{BlockModeDecrypt, KeyIvInit};
+use aes_gcm::aead::array::Array;
 use aes_gcm::aead::consts::{U12, U13, U14, U15, U16};
-use aes_gcm::aead::{AeadInPlace, KeyInit, generic_array::GenericArray};
+use aes_gcm::aead::{AeadInOut, KeyInit};
 use const_oid::ObjectIdentifier;
 use der::Decode;
 use mailcraft_ber::{self as ber, Tlv};
@@ -48,6 +49,10 @@ pub const MAX_CERTIFICATES: usize = 256;
 /// The most unwraps asked of the key holder for one message: every one may cost a PIN, a token
 /// or a private-key operation.
 pub const MAX_UNWRAPS: usize = 8;
+/// The most of them asked of one certificate's key: a message that names it again and again would
+/// have the system ask the owner about it each time. Two, so that one entry that doesn't open
+/// doesn't hide a good one after it; what comes after two is not tried.
+pub const MAX_UNWRAPS_PER_CERTIFICATE: usize = 2;
 
 const ENVELOPED_DATA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.3");
 const AUTH_ENVELOPED_DATA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.1.23");
@@ -250,7 +255,8 @@ struct Envelope<'a> {
 /// base64) for the owner's `certificates` (each in DER). `unwrap(i, transport, wrapped)` asks the
 /// key holder to unwrap `wrapped` with the private key of `certificates[i]`.
 ///
-/// At most [`MAX_UNWRAPS`] unwraps are asked. Never panics on any `cms`.
+/// At most [`MAX_UNWRAPS`] unwraps are asked, [`MAX_UNWRAPS_PER_CERTIFICATE`] of them of one
+/// certificate's key. Never panics on any `cms`.
 pub fn decrypt<E>(
     cms: &[u8],
     certificates: &[&[u8]],
@@ -268,6 +274,7 @@ pub fn decrypt<E>(
     // (A certificate that can't be read is one nothing is for, and keeps its place.)
     let certs: Vec<Option<Cert>> = certificates.iter().take(MAX_CERTIFICATES).map(|der| Cert::from_der(der)).collect();
     let mut asked = 0usize;
+    let mut asked_of = vec![0usize; certs.len()];
     let mut matched = false;
     for recipient in &envelope.recipients {
         for (index, cert) in certs.iter().enumerate() {
@@ -276,10 +283,16 @@ pub fn decrypt<E>(
             }
             matched = true;
             let Some(encrypted) = &envelope.encrypted else { return Err(DecryptError::Failed) };
+            // (The same certificate handed in twice is one: its key was asked at the first.)
+            if certificates.iter().take(index).any(|der| Some(der) == certificates.get(index)) {
+                continue;
+            }
+            let Some(asked_of) = asked_of.get_mut(index).filter(|asked| **asked < MAX_UNWRAPS_PER_CERTIFICATE) else { continue };
             if asked >= MAX_UNWRAPS {
                 return Err(DecryptError::Failed);
             }
             asked = asked.saturating_add(1);
+            *asked_of = asked_of.saturating_add(1);
             match unwrap(index, recipient.transport, recipient.wrapped) {
                 Unwrapped::Stop(e) => return Err(DecryptError::Holder(e)),
                 Unwrapped::Refused => {}
@@ -565,38 +578,36 @@ where
 fn gcm<C>(key: &[u8], encrypted: &Encrypted<'_>, auth: &Auth<'_>) -> Option<Zeroizing<Vec<u8>>>
 where
     C: aes_gcm::aes::cipher::BlockSizeUser<BlockSize = aes_gcm::aes::cipher::consts::U16>
-        + aes_gcm::aes::cipher::BlockEncrypt
-        + aes_gcm::aes::cipher::KeyInit
-        + aes_gcm::aes::cipher::BlockCipher,
+        + aes_gcm::aes::cipher::BlockCipherEncrypt
+        + aes_gcm::aes::cipher::KeyInit,
 {
     if encrypted.iv.len() != 12 || auth.tag.len() != auth.tag_len {
         return None;
     }
-    let nonce = GenericArray::from_slice(encrypted.iv);
+    let nonce = Array::<u8, U12>::try_from(encrypted.iv).ok()?;
     let aad = auth.attributes.as_deref().unwrap_or_default();
     let mut buffer = buffer_of(encrypted)?;
     // RFC 5084 §3.2: a tag of 12 to 16 octets.
     let ok = match auth.tag_len {
-        12 => gcm_open::<C, U12>(key, nonce, aad, &mut buffer, auth.tag)?,
-        13 => gcm_open::<C, U13>(key, nonce, aad, &mut buffer, auth.tag)?,
-        14 => gcm_open::<C, U14>(key, nonce, aad, &mut buffer, auth.tag)?,
-        15 => gcm_open::<C, U15>(key, nonce, aad, &mut buffer, auth.tag)?,
-        16 => gcm_open::<C, U16>(key, nonce, aad, &mut buffer, auth.tag)?,
+        12 => gcm_open::<C, U12>(key, &nonce, aad, &mut buffer, auth.tag)?,
+        13 => gcm_open::<C, U13>(key, &nonce, aad, &mut buffer, auth.tag)?,
+        14 => gcm_open::<C, U14>(key, &nonce, aad, &mut buffer, auth.tag)?,
+        15 => gcm_open::<C, U15>(key, &nonce, aad, &mut buffer, auth.tag)?,
+        16 => gcm_open::<C, U16>(key, &nonce, aad, &mut buffer, auth.tag)?,
         _ => false,
     };
     ok.then_some(buffer)
 }
 
 /// Whether `buffer` decrypts in place with AES-GCM and a tag of `T` octets.
-fn gcm_open<C, T>(key: &[u8], nonce: &GenericArray<u8, U12>, aad: &[u8], buffer: &mut [u8], tag: &[u8]) -> Option<bool>
+fn gcm_open<C, T>(key: &[u8], nonce: &Array<u8, U12>, aad: &[u8], buffer: &mut [u8], tag: &[u8]) -> Option<bool>
 where
     C: aes_gcm::aes::cipher::BlockSizeUser<BlockSize = aes_gcm::aes::cipher::consts::U16>
-        + aes_gcm::aes::cipher::BlockEncrypt
-        + aes_gcm::aes::cipher::KeyInit
-        + aes_gcm::aes::cipher::BlockCipher,
+        + aes_gcm::aes::cipher::BlockCipherEncrypt
+        + aes_gcm::aes::cipher::KeyInit,
     T: aes_gcm::TagSize,
 {
     let cipher = aes_gcm::AesGcm::<C, U12, T>::new_from_slice(key).ok()?;
-    let tag = GenericArray::<u8, T>::from_exact_iter(tag.iter().copied())?;
-    Some(cipher.decrypt_in_place_detached(nonce, aad, buffer, &tag).is_ok())
+    let tag = Array::<u8, T>::try_from(tag).ok()?;
+    Some(cipher.decrypt_inout_detached(nonce, aad, buffer.into(), &tag).is_ok())
 }

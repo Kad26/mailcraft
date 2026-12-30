@@ -296,7 +296,8 @@ fn the_setting_is_kept_and_answers_the_command() {
     let mut h = testing::window("view.mail");
     let app = h.state_mut();
     assert_eq!(app.execute("ui.attachmentPictures", json!({})).unwrap(), json!({"value": false}));
-    assert_eq!(app.execute("ui.attachmentPictures", json!({"value": null})).unwrap(), json!({"value": true}));
+    assert!(app.execute("ui.attachmentPictures", json!({"value": null})).is_err());
+    assert_eq!(app.execute("ui.attachmentPictures", json!({})).unwrap(), json!({"value": true}));
     assert_eq!(app.execute("ui.attachmentPictures", json!({"value": false})).unwrap(), json!({"value": false}));
     assert_eq!(app.execute("ui.attachmentPictures", json!({"value": true})).unwrap(), json!({"value": true}));
     assert!(app.execute("ui.attachmentPictures", json!({"value": "on"})).is_err());
@@ -469,4 +470,13 @@ fn synthesized_body_pictures_keep_openable_chips_and_follow_the_picture_setting(
         h.run_steps(3);
     }
     assert_eq!(opened.lock().unwrap().as_slice(), ["photo.png", "photo.png", "photo.png"]);
+    let app = h.state_mut();
+    let account = app.session.mailbox.message(ID).unwrap().account;
+    let junk = app.session.mailbox.folder_of_kind(account, mailcraft_model::FolderKind::Junk).unwrap();
+    app.execute("mail.move", json!({"id":ID,"folder":junk})).unwrap();
+    app.execute("folder.select", json!({"id":junk})).unwrap();
+    app.execute("mail.select", json!({"id":ID})).unwrap();
+    h.run_steps(6);
+    assert_eq!(super::view::kept(&h.ctx, ID, |laid, _| laid.stats.pictures), Some(0));
+    assert!(h.state().hit.rect_in(0, "attachmentMenu", attachment_key(ID, 0)).is_some());
 }

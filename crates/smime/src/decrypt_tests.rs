@@ -9,15 +9,16 @@ use std::cell::Cell;
 
 use aes::cipher::block_padding::Pkcs7;
 use aes::cipher::{BlockModeEncrypt, KeyIvInit};
+use aes_gcm::aead::array::Array;
 use aes_gcm::aead::consts::{U12, U13, U16};
-use aes_gcm::aead::{AeadInPlace, KeyInit, generic_array::GenericArray};
+use aes_gcm::aead::{AeadInOut, KeyInit};
 use const_oid::ObjectIdentifier;
 use der::{Decode, Encode};
 use proptest::prelude::*;
 use zeroize::Zeroizing;
 
 use crate::sign_tests::{random, root, rsa_key, rsa_public, signer_cert, signer_cert_with};
-use crate::{DecryptError, KeyTransport, MAX_UNWRAPS, Unwrapped, decrypt, is_enveloped};
+use crate::{DecryptError, KeyTransport, MAX_UNWRAPS, MAX_UNWRAPS_PER_CERTIFICATE, Unwrapped, decrypt, is_enveloped};
 
 const CONTENT: &[u8] = b"Content-Type: text/plain; charset=utf-8\r\n\r\nThe board meets on Friday.\r\n";
 
@@ -155,12 +156,12 @@ fn auth_enveloped(recipients: &[Vec<u8>], cek: &[u8], tag_len: usize, attributes
     let mut tag: Vec<u8> = match (cek.len(), tag_len) {
         (16, 12) => aes_gcm::AesGcm::<aes_gcm::aes::Aes128, U12, U12>::new_from_slice(cek)
             .unwrap()
-            .encrypt_in_place_detached(GenericArray::from_slice(&nonce), &aad_set, &mut buffer)
+            .encrypt_inout_detached(&Array::<u8, U12>::try_from(&nonce[..]).unwrap(), &aad_set, (&mut buffer[..]).into())
             .unwrap()
             .to_vec(),
         (32, 16) => aes_gcm::AesGcm::<aes_gcm::aes::Aes256, U12, U16>::new_from_slice(cek)
             .unwrap()
-            .encrypt_in_place_detached(GenericArray::from_slice(&nonce), &aad_set, &mut buffer)
+            .encrypt_inout_detached(&Array::<u8, U12>::try_from(&nonce[..]).unwrap(), &aad_set, (&mut buffer[..]).into())
             .unwrap()
             .to_vec(),
         // Other lengths: the 16-octet tag cut to `tag_len` (NIST SP 800-38D §5.2.1.2), or made
@@ -168,7 +169,7 @@ fn auth_enveloped(recipients: &[Vec<u8>], cek: &[u8], tag_len: usize, attributes
         (16, n) => {
             let mut tag = aes_gcm::AesGcm::<aes_gcm::aes::Aes128, U12, U16>::new_from_slice(cek)
                 .unwrap()
-                .encrypt_in_place_detached(GenericArray::from_slice(&nonce), &aad_set, &mut buffer)
+                .encrypt_inout_detached(&Array::<u8, U12>::try_from(&nonce[..]).unwrap(), &aad_set, (&mut buffer[..]).into())
                 .unwrap()
                 .to_vec();
             tag.resize(n, 0);
@@ -290,7 +291,7 @@ fn aes_gcm_tags_of_12_to_16_octets_open_and_no_others() {
     let mut buffer = CONTENT.to_vec();
     let tag13 = aes_gcm::AesGcm::<aes_gcm::aes::Aes128, U12, U13>::new_from_slice(&cek)
         .unwrap()
-        .encrypt_in_place_detached(GenericArray::from_slice(&nonce), &[], &mut buffer)
+        .encrypt_inout_detached(&Array::<u8, U12>::try_from(&nonce[..]).unwrap(), &[], (&mut buffer[..]).into())
         .unwrap();
     let message = auth_enveloped(std::slice::from_ref(&recipient), &cek, 13, None, false);
     assert!(message.windows(13).any(|w| w == tag13.as_slice()));
@@ -441,15 +442,63 @@ fn the_key_holder_stopping_stops_everything_and_says_why() {
 #[test]
 fn no_more_than_a_few_unwraps_are_asked_of_the_key_holder() {
     let ada = owner("ada@example.org");
-    let rid = rid_issuer_serial(&ada.cert);
-    let message = enveloped(&vec![ktri(rid, KeyTransport::Pkcs1v15, &[5; 256]); 40], AES256_CBC, &[0u8; 32]);
+    let certs: Vec<Vec<u8>> = (0..=MAX_UNWRAPS).map(|n| signer_cert("ada@example.org", &rsa_public(ada.key), &root(&format!("Root {n}")))).collect();
+    let recipients: Vec<Vec<u8>> = certs.iter().map(|cert| ktri(rid_issuer_serial(cert), KeyTransport::Pkcs1v15, &[5; 256])).collect();
+    let message = enveloped(&recipients, AES256_CBC, &[0u8; 32]);
+    let ders: Vec<&[u8]> = certs.iter().map(Vec::as_slice).collect();
     let asked = Cell::new(0);
-    let result = decrypt(&message, &[&ada.cert], |_, _, _| {
+    let result = decrypt(&message, &ders, |_, _, _| {
         asked.set(asked.get() + 1);
         Unwrapped::<&str>::Refused
     });
     assert_eq!(result.err(), Some(DecryptError::Failed));
     assert_eq!(asked.get(), MAX_UNWRAPS);
+}
+
+/// Review of #3222: each try can put up the system's question about the key, so a message that
+/// names one certificate again and again has it asked about twice at most, and one of another
+/// certificate still opens the message.
+#[test]
+fn a_certificate_named_again_and_again_is_asked_about_twice_at_most() {
+    let ada = owner("ada@example.org");
+    let other = signer_cert("ada@example.org", &rsa_public(ada.key), &root("Another Root"));
+    let cek = [0x42u8; 32];
+    let wrapped = wrap(ada.key, KeyTransport::Pkcs1v15, &cek);
+    let bad = ktri(rid_issuer_serial(&ada.cert), KeyTransport::Pkcs1v15, &[5; 256]);
+    let run = |recipients: &[Vec<u8>]| {
+        let asked = Cell::new([0usize; 2]);
+        let result = decrypt(&enveloped(recipients, AES256_CBC, &cek), &[&ada.cert, &other], |at, _, bytes| {
+            let mut counts = asked.get();
+            counts[at] += 1;
+            asked.set(counts);
+            if bytes == wrapped { Unwrapped::Key(cek.to_vec().into()) } else { Unwrapped::<&str>::Refused }
+        });
+        (result.map(|d| d.certificate), asked.get())
+    };
+    assert_eq!(run(&vec![bad.clone(); 40]), (Err(DecryptError::Failed), [MAX_UNWRAPS_PER_CERTIFICATE, 0]));
+
+    let mut then_another = vec![bad.clone(); 40];
+    then_another.push(ktri(rid_issuer_serial(&other), KeyTransport::Pkcs1v15, &wrapped));
+    assert_eq!(run(&then_another), (Ok(1), [MAX_UNWRAPS_PER_CERTIFICATE, 1]));
+
+    // The same certificate handed in twice (CodeRabbit on #3222) is still one.
+    let asked = Cell::new(0);
+    let twice = decrypt(&enveloped(&vec![bad.clone(); 40], AES256_CBC, &cek), &[&ada.cert, &ada.cert], |_, _, _| {
+        asked.set(asked.get() + 1);
+        Unwrapped::<&str>::Refused
+    });
+    assert_eq!((twice.err(), asked.get()), (Some(DecryptError::Failed), MAX_UNWRAPS_PER_CERTIFICATE));
+
+    // Nor does it use up both tries on one entry, before a good one.
+    let good = ktri(rid_issuer_serial(&ada.cert), KeyTransport::Pkcs1v15, &wrapped);
+    let asked = Cell::new(0);
+    let then_good = decrypt(&enveloped(&[bad.clone(), good.clone()], AES256_CBC, &cek), &[&ada.cert, &ada.cert], |_, _, bytes| {
+        asked.set(asked.get() + 1);
+        if bytes == wrapped { Unwrapped::Key(cek.to_vec().into()) } else { Unwrapped::<&str>::Refused }
+    });
+    assert_eq!((then_good.map(|d| d.certificate), asked.get()), (Ok(0), 2));
+
+    assert_eq!(run(&[bad, good]), (Ok(0), [2, 0]), "an entry that doesn't open doesn't hide a good one");
 }
 
 #[test]

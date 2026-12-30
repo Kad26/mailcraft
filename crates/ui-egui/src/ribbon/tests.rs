@@ -175,7 +175,7 @@ fn the_mail_row_is_in_order() {
     let buttons = row(&tab);
     let keys: Vec<&str> = buttons.iter().map(|b| b.item.key).collect();
     assert_eq!(
-        keys.iter().take(12).copied().collect::<Vec<_>>(),
+        keys.iter().take(13).copied().collect::<Vec<_>>(),
         [
             "mail.new",
             "mail.delete",
@@ -187,12 +187,13 @@ fn the_mail_row_is_in_order() {
             "mail.toggleRead",
             "categorize",
             "followUp",
+            "snooze",
             "rules",
             "filter"
         ]
     );
-    let sections: Vec<u8> = buttons.iter().take(12).map(|b| b.item.section).collect();
-    assert_eq!(sections, [0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4]);
+    let sections: Vec<u8> = buttons.iter().take(13).map(|b| b.item.section).collect();
+    assert_eq!(sections, [0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 3, 4, 4]);
     let button = |key: &str| buttons.iter().find(|b| b.item.key == key).unwrap();
     // New Email and Delete run their command and open a menu; Move only opens one; Archive only runs.
     assert!(button("mail.new").is_split() && button("mail.new").drops.iter().map(|d| d.key).eq(["newItems"]));
@@ -247,6 +248,20 @@ fn the_mail_row_is_in_order() {
     let follow_up = buttons.iter().find(|b| b.item.key == "followUp").unwrap();
     assert_eq!(follow_up.drops.len(), 5);
     assert!(follow_up.item.command.is_none() && !follow_up.is_split());
+}
+
+/// Mail › Home has Print, in both layouts: it opens the Print dialog, as Ctrl+P does (#3235).
+#[test]
+fn home_prints_the_message_in_view() {
+    for mode in ["simplified", "classic"] {
+        let mut harness = window(app(), 2400.0);
+        harness.state_mut().execute("ui.ribbonMode", json!({"value": mode})).unwrap();
+        harness.state_mut().run("mail.next", json!({})).unwrap();
+        harness.run_steps(3);
+        let pos = harness.state().hit.rect("ribbon", hit_id("file.print")).unwrap_or_else(|| panic!("{mode}: no Print")).center();
+        click(&mut harness, pos);
+        assert_eq!(harness.state().dialog.as_ref().map(|d| d.name()), Some("print"), "{mode}");
+    }
 }
 
 /// Calendar › View has the four views, the one in use marked, in place of the messages'
@@ -401,7 +416,8 @@ fn the_simplified_row_fits_at_every_width() {
         harness.run_steps(3);
         let more = check_row(&harness, "mail home");
         match width as u32 {
-            1200 => assert!(more.is_empty(), "{more:?}"),
+            // (All but the two Find Related buttons, which Snooze takes the room of.)
+            1200 => assert_eq!(more, ["mail.findRelated", "mail.findFromSender"]),
             800 => assert!(
                 more.contains(&"mail.findRelated") && more.contains(&"mail.findFromSender") && !more.contains(&"mail.delete") && most >= more.len(),
                 "{more:?}"
@@ -645,7 +661,7 @@ fn the_classic_layout_sets_every_control_in_its_group() {
             }
         }
     }
-    // Mail › Home, group by group, as the classic ribbon has always had it.
+    // Mail › Home, group by group, as the classic ribbon has always had it (and Print, #3235).
     let a = app();
     let tab = describe(&a);
     let groups: Vec<(&str, Vec<&str>)> =
@@ -655,9 +671,12 @@ fn the_classic_layout_sets_every_control_in_its_group() {
         [
             ("New", vec!["New\nEmail", "New\nItems"]),
             ("Delete", vec!["Delete", "Archive", "Junk", "Delete Permanently"]),
-            ("Respond", vec!["Reply", "Reply\nAll", "Forward", "Forward as Attachment", "Reply and Delete", "View Source", "Meeting", "Add Sender"]),
+            (
+                "Respond",
+                vec!["Reply", "Reply\nAll", "Forward", "Forward as Attachment", "Reply and Delete", "View Source", "Meeting", "Add Sender", "Print"]
+            ),
             ("Move", vec!["Move", "Rules", "Resend Message"]),
-            ("Tags", vec!["Unread/\nRead", "Categorize", "Follow\nUp", "Pin"]),
+            ("Tags", vec!["Unread/\nRead", "Categorize", "Follow\nUp", "Snooze", "Pin"]),
             ("Find", vec!["Filter\nEmail", "Related", "From Sender"]),
             ("Send/Receive", vec!["Send/Receive\nAll Folders"]),
         ]
@@ -778,4 +797,36 @@ fn folder_search_arrows_move_and_escape_clears() {
     assert!(h.query_by_label_contains("Drafts").is_none());
     press(&mut h, egui::Key::Escape);
     assert!(h.query_by_label_contains("Drafts").is_some());
+}
+
+/// #2362: a screen reader has a control that stays on (Options › Bcc) as a check box with its
+/// state, in both layouts, and hears it change; one with no state stays a plain button.
+#[test]
+fn a_control_that_stays_on_is_a_check_box_with_its_state() {
+    use egui::accesskit::{Role, Toggled};
+    use egui_kittest::kittest::NodeT as _;
+    let mut harness = window(app(), 2400.0);
+    for (mode, on) in [("classic", true), ("simplified", false)] {
+        harness.state_mut().execute("ui.ribbonMode", json!({"value": mode})).unwrap();
+        for (command, params) in
+            [("view.mail", json!({})), ("mail.first", json!({})), ("mail.reply", json!({})), ("ui.tab", json!({"tab": "Options"}))]
+        {
+            harness.state_mut().run(command, params).unwrap();
+        }
+        harness.run_steps(3);
+        assert_eq!(harness.state().ui.show_bcc, !on, "{mode}");
+        let state = |h: &Window| h.get_by_role_and_label(Role::CheckBox, "Bcc").accesskit_node().toggled();
+        assert_eq!(state(&harness), Some(if on { Toggled::False } else { Toggled::True }), "{mode}");
+        harness.get_by_role_and_label(Role::CheckBox, "Bcc").click();
+        harness.run_steps(3);
+        assert_eq!(harness.state().ui.show_bcc, on, "{mode}");
+        assert_eq!(state(&harness), Some(if on { Toggled::True } else { Toggled::False }), "{mode}");
+        harness.state_mut().run("compose.close", json!({"discard": true})).unwrap();
+        harness.run_steps(3);
+    }
+    // A button with no state, in the classic layout, says none.
+    harness.state_mut().execute("ui.ribbonMode", json!({"value": "classic"})).unwrap();
+    harness.state_mut().run("ui.tab", json!({"tab": "Home"})).unwrap();
+    harness.run_steps(3);
+    assert_eq!(harness.get_by_role_and_label(Role::Button, "Junk").accesskit_node().toggled(), None);
 }

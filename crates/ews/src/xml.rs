@@ -30,8 +30,9 @@ use quick_xml::events::{BytesRef, BytesStart, Event};
 
 /// Deepest the elements may nest.
 pub const MAX_DEPTH: usize = 40;
-/// Most elements in one answer.
-pub const MAX_NODES: usize = 100_000;
+/// Most elements in one answer: room for a list of more folders than are taken in, at nine or ten
+/// elements to a folder (#3144). (What they cost together is held to the budget, [`budget`].)
+pub const MAX_NODES: usize = 200_000;
 /// Longest name of an element or an attribute that is kept (a longer one is no name anybody
 /// asks for), most attributes read of one element, and the longest value of one.
 const MAX_NAME: usize = 64;
@@ -42,8 +43,9 @@ const MAX_TAG_ATTRIBUTES: usize = 64;
 /// Longest text kept of one element (bytes): an id, a name, a property in base64.
 pub const MAX_TEXT: usize = 8_192;
 /// Longest text kept of a `MimeContent` (bytes): a whole message in base64, which the answer to
-/// `GetItem` carries in one element. (Charged at its real size, like any text.)
-pub const MAX_MIME_TEXT: usize = 16 * 1024 * 1024;
+/// `GetItem` carries in one element. (Charged at its real size, like any text.) As much as the
+/// answer it comes in may weigh, so that what an answer is given room for is never cut.
+pub const MAX_MIME_TEXT: usize = crate::http::MAX_RESPONSE_LIMIT;
 /// Longest text kept of an item's `Body` or `TextBody` (bytes): the notes of an appointment, which
 /// the mailbox keeps up to 100,000 characters of. A longer one is empty and [`Node::text_cut`].
 pub const MAX_BODY_TEXT: usize = 512 * 1024;
@@ -51,6 +53,11 @@ pub const MAX_BODY_TEXT: usize = 512 * 1024;
 /// has, which grows with the folder (a compressed list of the items it has told of): a large
 /// folder's runs to some tens of kilobytes.
 pub const MAX_SYNC_STATE: usize = 1024 * 1024;
+/// Longest text kept of the `Message` of an automatic reply, inside an `InternalReply` or an
+/// `ExternalReply` ([MS-OXWOOF]; bytes): its HTML, with room over the 128 000 bytes the schema
+/// advises, so that the reader that caps it can tell. Any other element named `Message` (an item
+/// of the types' namespace) has [`MAX_TEXT`].
+pub const MAX_MESSAGE_TEXT: usize = 256 * 1024;
 /// Longest text kept of a `Value` inside a `DictionaryValue` (bytes, counted as it reads once its
 /// references are resolved, like any text): a user configuration's entry, among them the HTML
 /// signature of Outlook on the web. That reader holds it to a smaller size of its own
@@ -61,14 +68,18 @@ pub const MAX_DICTIONARY_TEXT: usize = 96 * 1024;
 /// allocator's share of the block that holds it in its parent's `children`. (The vectors of a
 /// node are shrunk to fit when it is closed, so that a vector's spare room is no further cost.)
 const NODE_COST: usize = std::mem::size_of::<Node>() + 48;
-/// What the whole tree may cost, whatever the body weighs (bytes).
+/// What the whole tree may cost, whatever the body weighs, but for a heavier body (bytes; [`budget`]).
 const MAX_BUDGET: usize = 64 * 1024 * 1024;
 
 /// What a tree of a document of `body_len` bytes may cost: sixteen times the document and a
-/// little more, never above 64 MiB. Every element costs a fixed amount and what it holds; a
-/// namespace costs once however many elements it is declared on.
+/// little more, never above 64 MiB; for an answer that weighs more than that itself (a message
+/// whole, one text), its own weight and that little, never above the most an answer may weigh.
+/// Every element costs a fixed amount and what it holds; a namespace costs once however many
+/// elements it is declared on.
 pub fn budget(body_len: usize) -> usize {
-    body_len.saturating_mul(16).saturating_add(256 * 1024).min(MAX_BUDGET)
+    const LITTLE: usize = 256 * 1024;
+    let most = MAX_BUDGET.max(body_len.min(crate::http::MAX_RESPONSE_LIMIT).saturating_add(LITTLE));
+    body_len.saturating_mul(16).saturating_add(LITTLE).min(most)
 }
 
 /// The answer isn't a document that can be read.
@@ -300,11 +311,15 @@ impl Walk {
 
     fn text(&mut self, text: &str) -> Result<(), Malformed> {
         let text = clean(text);
-        let in_dictionary = self.stack.iter().rev().nth(1).is_some_and(|parent| parent.node.name == "DictionaryValue");
+        let parent = self.stack.iter().rev().nth(1).map(|parent| parent.node.name.as_str());
+        let in_dictionary = parent == Some("DictionaryValue");
+        let in_reply = matches!(parent, Some("InternalReply" | "ExternalReply"));
         let Some(open) = self.stack.last_mut() else { return Ok(()) };
         let cap = match open.node.name.as_str() {
             "MimeContent" => MAX_MIME_TEXT,
             "SyncState" => MAX_SYNC_STATE,
+            // (An automatic reply's HTML, [MS-OXWOOF]: the schema advises 128 000 bytes at most.)
+            "Message" if in_reply => MAX_MESSAGE_TEXT,
             "Value" if in_dictionary => MAX_DICTIONARY_TEXT,
             "Body" | "TextBody" => MAX_BODY_TEXT,
             _ => MAX_TEXT,

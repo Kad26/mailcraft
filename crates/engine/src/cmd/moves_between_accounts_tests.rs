@@ -1639,7 +1639,7 @@ fn moving_many_at_once_does_what_moving_each_in_turn_does() {
 }
 
 #[test]
-fn what_is_moving_out_of_a_server_is_found_at_once_as_it_is_for_each_message() {
+fn what_is_moving_out_of_a_server_is_found_and_what_moves_within_one_is_not() {
     let (mut s, a, kept) = imap();
     let archive = s.mailbox.folder_of_kind(a, FolderKind::Archive).unwrap();
     // Out of the IMAP account onto this computer, and within it.
@@ -1652,9 +1652,7 @@ fn what_is_moving_out_of_a_server_is_found_at_once_as_it_is_for_each_message() {
     let body = Body { text: "All of it.".into(), html: None };
     let m = s.mailbox.add_message(Message { folder: inbox, subject: "Receipt".into(), server: Some(server), body, ..Default::default() }).unwrap();
     s.run("mail.move", &json!({"ids": [m], "folder": kept})).unwrap();
-    let each: std::collections::HashSet<Id> = s.mailbox.messages.keys().copied().filter(|id| s.mailbox.moving_out_of_a_server(*id)).collect();
-    assert_eq!(each, [titled(&s, "Two"), m].into_iter().collect());
-    assert_eq!(s.mailbox.moving_out_of_servers(), each);
+    assert_eq!(s.mailbox.moving_out_of_servers(), [titled(&s, "Two"), m].into_iter().collect());
 }
 
 #[test]
@@ -1843,7 +1841,7 @@ fn a_rule_files_new_microsoft_mail_into_gmail_once_it_has_come_down_whole() {
     // and Gmail is given nothing of it until then.
     let rota = titled(&s, "Rota");
     assert_eq!((at(&s, rota), s.mailbox.message(rota).unwrap().unfetched), ((a, gmail, 0), true));
-    let fetch = crate::cmd::graph_down::fetch_queue_passing_over(&s.mailbox, ms, 10, 1_800_000_000, &Default::default());
+    let fetch = crate::cmd::graph_down::fetch_queue_passing_over(&s.mailbox, ms, 10, 1_800_000_000, &Default::default(), None);
     assert_eq!(fetch, ["R1"]);
     assert!(sync_request(&s, a).unwrap().places.is_empty());
     let mime = b"Message-ID: <rota@example.org>\r\nFrom: boss@example.org\r\nSubject: Rota\r\nX-MS-Exchange-Organization-AuthAs: Internal\r\n\r\nThe rota, all of it.\r\n".to_vec();
@@ -1859,6 +1857,34 @@ fn a_rule_files_new_microsoft_mail_into_gmail_once_it_has_come_down_whole() {
     assert_eq!(at(&s, rota), (a, gmail, 40));
     let changes = graph_mail_request(&s, ms).unwrap().messages;
     assert!(changes.iter().any(|c| matches!(c, MessageChange::MovedOut { message, id } if *message == rota && id == "R1")), "{changes:?}");
+}
+
+/// A Microsoft message that isn't downloaded yet and was moved into an IMAP folder (where the IMAP
+/// run fetches it) goes back where it came from: the guard against moving an IMAP account's own
+/// previews is not for it (#653). Opening it there can't help, it has no UID yet.
+#[test]
+fn an_unfetched_microsoft_message_moved_into_an_imap_folder_can_go_back() {
+    let (mut s, a, _) = imap();
+    let ms = microsoft(&mut s, OWNER);
+    let gmail = s.mailbox.folder_of_kind(a, FolderKind::Inbox).unwrap();
+    let inbox = s.mailbox.folder_of_kind(ms, FolderKind::Inbox).unwrap();
+    let there = GraphMessage {
+        server: ServerMessage { id: "R1".into(), folder: "in".into(), ..Default::default() },
+        from: Address::new("", "boss@example.org"),
+        subject: "Rota".into(),
+        message_id: "rota@example.org".into(),
+        ..Default::default()
+    };
+    let page = MessagePage { folder: "in".into(), messages: vec![there], ..Default::default() };
+    apply_graph_mail(&mut s, GraphMailResult { account: ms, email: OWNER.into(), pages: vec![page], partial: true, ..Default::default() }).unwrap();
+    let rota = titled(&s, "Rota");
+    assert!(s.mailbox.message(rota).unwrap().unfetched);
+    s.run("mail.move", &json!({"ids": [rota], "folder": gmail})).unwrap();
+    assert_eq!(at(&s, rota).1, gmail);
+    // Back: not "isn't downloaded yet" (the next Send/Receive would be the only way out).
+    s.run("mail.move", &json!({"ids": [rota], "folder": inbox})).unwrap();
+    assert_eq!(at(&s, rota), (ms, inbox, 0));
+    assert!(s.mailbox.message(rota).unwrap().moving_out.is_none());
 }
 
 /// Where each message titled `subject` is: its account, its folder's name, its UID and its server id.

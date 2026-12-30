@@ -10,7 +10,7 @@
 
 use mailcraft_model::outlook_colors::{OUTLOOK_COLORS, outlook_preset};
 use mailcraft_model::sync::same_category;
-use mailcraft_model::{GREY_CATEGORY, Id, MAX_NAME, Mailbox, Rgb, category_key, clean_name};
+use mailcraft_model::{GREY_CATEGORY, Id, MAX_MADE_CATEGORIES, Mailbox, Rgb, category_key, remote::category_name};
 use serde_json::{Value, json};
 
 use super::{bad, done};
@@ -26,7 +26,7 @@ pub fn specs() -> Vec<CommandSpec> {
             r#"{"name": string, "account": number} — a category of a Microsoft account's list that is kept on this computer only ("outlook": false in `category.list`) goes to its server with the next job, in the nearest of the server's colours"#,
         ),
         CommandSpec::new("category.list", "All Categories", "Home › Tags", list).pure().params(
-            r##"{"account"?: number} — answers {"categories": [{"name", "color", "outlook"}], "accounts": the accounts with a list of their own; for a Microsoft account's list also "readOnly": bool (MailCraft may not change its server's list) and "colors": ["#RRGGBB"] (the colours it takes)}"##,
+            r##"{"account"?: number} — answers {"categories": [{"name", "color", "outlook"}], "accounts": the accounts with a list of their own, down the folder pane; for a Microsoft account's list also "readOnly": bool (MailCraft may not change its server's list) and "colors": ["#RRGGBB"] (the colours it takes)}"##,
         ),
     ]
 }
@@ -41,9 +41,6 @@ pub fn list_account(s: &Session, v: &Value) -> Result<Id, CmdError> {
     }
 }
 
-/// Most categories the owner makes on one list.
-const MAX_MADE: usize = 200;
-
 fn set(s: &mut Session, v: &Value) -> CmdResult {
     let color = Rgb::parse(p::req_str(v, "color")?).ok_or_else(|| bad("`color` looks like #2E8B57"))?;
     let account = list_account(s, v)?;
@@ -57,6 +54,13 @@ fn set(s: &mut Session, v: &Value) -> CmdResult {
     }
     s.mailbox.set_category(account, name, color)?;
     done()
+}
+
+/// Whether an item that carries `had` has `name` already with a control character in it, a tab,
+/// say: from its server, or from a file. Such a one is the list's as the list keeps it, and stays
+/// as it is when it is put on again; a server knows it only by that spelling (#454).
+pub(super) fn has_own_spelling(had: &[String], name: &str) -> bool {
+    had.iter().any(|c| c.chars().any(char::is_control) && same_category(c, name))
 }
 
 /// The spelling an item of `account` gives the category `name` it is put on: its list's own, or
@@ -87,7 +91,7 @@ pub(crate) fn joining(s: &Session, account: Id, given: &[String], had: &[String]
         return Vec::new();
     }
     // (A copy only when a name is new to the list: most calls give names it has.)
-    if given.iter().filter_map(|g| clean_name(g)).all(|name| mb.category_of(account, &name).is_some()) {
+    if given.iter().filter_map(|g| category_name(g)).all(|name| mb.category_of(account, &name).is_some()) {
         return Vec::new();
     }
     let mut copy = mb.clone();
@@ -104,7 +108,7 @@ pub(crate) fn joining(s: &Session, account: Id, given: &[String], had: &[String]
 /// joins the list, as putting it on with Categorize does, and so does one that was on the list
 /// of the account it was in (an event moved to another account's calendar). One it carried
 /// already that neither list has stays as the item had it, so that an edit that changes nothing
-/// of its categories needs no room on a full list. Names are compared as [`clean_name`] leaves
+/// of its categories needs no room on a full list. Names are compared as [`category_name`] leaves
 /// them, so that one the item came with that is longer than a typed name may be (from an
 /// `.ics`, say) is still its own, and isn't cut and put on the list as a new one. Such a name is
 /// first looked for by its whole spelling, so that two the item carries that differ only past
@@ -126,7 +130,7 @@ fn spelled_all_in(mb: &mut Mailbox, account: Id, given: &[String], had: &[String
     let mut had_clean: HashMap<String, &str> = HashMap::new();
     for c in had.iter().map(|c| c.trim()) {
         had_whole.entry(fold(c)).or_insert(c);
-        if let Some(clean) = clean_name(c)
+        if let Some(clean) = category_name(c)
             && !given_whole.contains(&fold(c))
         {
             had_clean.entry(fold(&clean)).or_insert(c);
@@ -137,11 +141,11 @@ fn spelled_all_in(mb: &mut Mailbox, account: Id, given: &[String], had: &[String
     let mut keys: HashSet<String> = HashSet::new();
     let mut carried: Vec<String> = Vec::new();
     for raw in given {
-        let Some(name) = clean_name(raw) else { continue };
+        let Some(name) = category_name(raw) else { continue };
         let whole = raw.trim();
         // A name that wasn't cut may be the cut beginning of a long one the item had, as given
         // back; one that was cut is the item's only by its whole spelling.
-        let cut = whole.chars().filter(|c| !c.is_control()).nth(MAX_NAME).is_some();
+        let cut = mailcraft_model::remote::is_category_name_cut(whole);
         let had_as = had_whole.get(&fold(whole)).copied().or_else(|| (!cut).then(|| had_clean.get(&fold(&name)).copied()).flatten());
         let key = had_as.unwrap_or(&name);
         if !keys.insert(fold(key)) {
@@ -152,6 +156,9 @@ fn spelled_all_in(mb: &mut Mailbox, account: Id, given: &[String], had: &[String
         let listed = |mb: &Mailbox, list: Id| mb.category_of(list, key).is_some();
         let spelling = match had_as {
             Some(c) if !listed(mb, account) && !listed(mb, had_account) => c.to_string(),
+            // (One with a control character in it, from a file, is the list's as the list keeps
+            // it, and keeps the item's spelling, as a message's does, #454.)
+            Some(c) if c.chars().any(char::is_control) && listed(mb, account) => c.to_string(),
             // Else the list's spelling, or the item's as it joins the list.
             Some(c) => spelled_in(mb, account, c, true)?,
             None => spelled_in(mb, account, &name, true)?,
@@ -168,7 +175,7 @@ fn check_room(s: &Session, account: Id) -> Result<(), CmdError> {
 }
 
 fn room_in(mb: &Mailbox, account: Id) -> Result<(), CmdError> {
-    if mb.categories_read_only(account).is_none() && mb.categories_of(account).len() >= MAX_MADE {
+    if mb.categories_read_only(account).is_none() && mb.categories_of(account).len() >= MAX_MADE_CATEGORIES {
         return Err(super::fail("there are too many categories"));
     }
     Ok(())
@@ -214,7 +221,7 @@ fn remove(s: &mut Session, v: &Value) -> CmdResult {
 /// many are kept on this computer alone.
 fn categorized_events(s: &Session) -> Vec<mailcraft_model::Event> {
     let mb = &s.mailbox;
-    let on_server = |e: &mailcraft_model::Event| !e.categories.is_empty() && e.origin.is_remote() && !e.origin.id.is_empty() && told(mb, e);
+    let on_server = |e: &mailcraft_model::Event| !e.categories.is_empty() && e.origin.is_remote() && !e.origin.id.is_empty() && told(s, e);
     mb.events.values().filter(|e| on_server(e)).map(|e| (**e).clone()).collect()
 }
 
@@ -227,7 +234,7 @@ fn categorized_events(s: &Session) -> Vec<mailcraft_model::Event> {
 fn tell_events(s: &mut Session, before: &[mailcraft_model::Event]) -> Result<(), CmdError> {
     let offset_at = super::remote::offset_of(s);
     for e in before {
-        if !told(&s.mailbox, e) {
+        if !told(s, e) {
             continue;
         }
         if s.mailbox.event(e.id).is_some_and(|now| now.categories != e.categories)
@@ -240,10 +247,20 @@ fn tell_events(s: &mut Session, before: &[mailcraft_model::Event]) -> Result<(),
 }
 
 /// Whether a change of `e`'s categories goes to its server ([`tell_events`]): its calendar may be
-/// changed there, and isn't a shared mailbox's.
-pub(crate) fn told(mb: &mailcraft_model::Mailbox, e: &mailcraft_model::Event) -> bool {
+/// changed there, and isn't a shared mailbox's. A calendar server's (#209 D6) only while
+/// changes go up ([`Session::sends_calendar_changes`]) and for what may change there from here: a meeting keeps the old
+/// name on the server, as on a calendar this account may only read.
+pub(crate) fn told(s: &Session, e: &mailcraft_model::Event) -> bool {
+    let mb = &s.mailbox;
     let shared = mb.calendar(e.calendar).and_then(|c| mb.account(c.origin.account)).is_some_and(|a| a.is_shared());
-    !shared && super::remote::writable(mb, e.calendar).is_ok()
+    let dav = s.sends_calendar_changes(e.origin.account)
+        && super::remote::dav_addable(mb, e.calendar)
+        && super::remote::dav_changeable(e, e).is_ok()
+        // (Nor for one whose categories may not all be here: it keeps the old name there, too.)
+        && !mailcraft_model::dav_down::categories_cut(e)
+        && super::remote::dav_shown(s, e).is_ok()
+        && !super::dav_sync::untagged(s, e);
+    !shared && (super::remote::writable(mb, e.calendar).is_ok() || dav)
 }
 
 /// The refusal of a rename or a deletion that changes more events of calendars kept on a server
@@ -251,7 +268,7 @@ pub(crate) fn told(mb: &mailcraft_model::Mailbox, e: &mailcraft_model::Event) ->
 /// would never make room for them all. `None` when it would.
 fn more_than_can_wait(s: &Session, before: &[mailcraft_model::Event]) -> Option<CmdError> {
     let mb = &s.mailbox;
-    let on_server = |e: &&mailcraft_model::Event| e.origin.is_remote() && !e.origin.id.is_empty() && told(mb, e);
+    let on_server = |e: &&mailcraft_model::Event| e.origin.is_remote() && !e.origin.id.is_empty() && told(s, e);
     let changed = before.iter().filter(on_server).filter(|e| mb.event(e.id).is_some_and(|now| now.categories != e.categories)).count();
     (changed > mailcraft_model::remote::MAX_EVENT_CHANGES)
         .then(|| failed!("This category is on more events of calendars kept on a server than can wait to be sent at once: nothing was changed."))
@@ -278,7 +295,8 @@ fn list(s: &mut Session, v: &Value) -> CmdResult {
     let read = outlooks_list(s, account).is_some();
     let listed = |name: &str| if synced { in_outlook(s, account, name) } else { read.then(|| on_outlooks_list(s, account, name)) };
     let categories = s.mailbox.categories_of(account).iter().map(|c| json!({"name": c.name, "color": c.color.hex(), "outlook": listed(&c.name)}));
-    let own = s.mailbox.accounts.iter().filter(|a| s.mailbox.account_categories.contains_key(&a.id));
+    // The accounts with a list of their own, down the folder pane.
+    let own = s.mailbox.account_rows().into_iter().filter(|a| s.mailbox.account_categories.contains_key(&a.id));
     let mut answer =
         json!({"categories": categories.collect::<Vec<_>>(), "accounts": own.map(|a| json!({"id": a.id, "email": a.email})).collect::<Vec<_>>()});
     if synced && let Some(answer) = answer.as_object_mut() {
