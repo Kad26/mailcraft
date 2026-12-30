@@ -578,6 +578,14 @@ fn a_retained_occurrence_follows_an_edit_but_not_a_reschedule() {
     assert_eq!(app.reminders.showing.len(), 1);
     let r = &app.reminders.showing[0];
     assert_eq!((r.event, r.title.as_str(), r.location.as_str()), (id, "Updated", "Main hall"));
+    app.execute("edit.undo", json!({})).unwrap();
+    refresh(&mut app);
+    assert_eq!(app.reminders.showing.len(), 1);
+    assert_eq!(app.reminders.showing[0].event, series);
+    assert_eq!(app.reminders.showing[0].title, "Weekly");
+    app.execute("edit.redo", json!({})).unwrap();
+    refresh(&mut app);
+    assert_eq!(app.reminders.showing[0].event, id);
     app.execute("calendar.edit", json!({"id":id,"start":"2026-10-14T17:00","end":"2026-10-14T17:30"})).unwrap();
     refresh(&mut app);
     assert!(app.reminders.showing.is_empty());

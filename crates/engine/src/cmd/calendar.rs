@@ -847,10 +847,11 @@ fn change_one(s: &mut Session, v: &Value, series: &Event, day: Date, changed: Ev
         remote::note_occurrence_changed(s, series, day, id, Event { id, ..was }, send)?;
     }
     if s.prefs.keep_calendar_reminders {
-        if s.reminder_splits.len() >= 400 {
-            s.reminder_splits.pop_front();
+        let splits = std::sync::Arc::make_mut(&mut s.reminder_splits);
+        if splits.len() >= 400 {
+            splits.pop_front();
         }
-        s.reminder_splits.push_back((series.id, day, id));
+        splits.push_back((series.id, day, id));
     }
     focus(s, id);
     Ok(json!({"id": id, "series": series.id, "occurrence": day.iso()}))

@@ -1011,18 +1011,30 @@ pub fn retained_reminder(s: &Session, raised: &Reminder, instant: Option<mailcra
     let here = super::remote::offset_of(s);
     // The display zone can change while a reminder is up. Whole days stay on the same date.
     let start = instant.map_or(raised.start, |at| s.local(at));
-    let event = if series.recurrence.is_some() {
+    let day = instant.map_or(start.date, |at| series.occurrence_day(at, &here));
+    let event = if series.recurrence.is_some() && series.exceptions.contains(&day) && series.occurrence_times(day, &here).0 == start {
+        // An edit made here has a session link. A downloaded exception instead names
+        // its series and original day on the same account. Never guess by title or time.
         s.reminder_splits
             .iter()
             .rev()
-            .find_map(|&(id, day, replacement)| {
-                if id == series.id && series.exceptions.contains(&day) && series.occurrence_times(day, &here).0 == start {
-                    s.mailbox.event(replacement)
-                } else {
-                    None
+            .find(|&&(id, on, _)| id == series.id && on == day)
+            .and_then(|&(_, _, replacement)| s.mailbox.event(replacement))
+            .or_else(|| {
+                if series.origin.id.is_empty() {
+                    return None;
                 }
-            })
-            .unwrap_or(series)
+                s.mailbox
+                    .events
+                    .values()
+                    .find(|e| {
+                        e.origin.occurrence == Some(day)
+                            && e.origin.account == series.origin.account
+                            && e.origin.series == series.origin.id
+                            && e.calendar == series.calendar
+                    })
+                    .map(AsRef::as_ref)
+            })?
     } else {
         series
     };

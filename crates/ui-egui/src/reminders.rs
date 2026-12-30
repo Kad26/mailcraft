@@ -40,12 +40,20 @@ const MARGIN: f32 = 12.0;
 const FOOT: f32 = 26.0;
 const FOOT_GAP: f32 = 12.0;
 
+/// The original event still identifies a series occurrence after an edit splits it
+/// off. A later Undo can then show the series again, with the same snooze.
+struct Raised {
+    original: u64,
+    instant: Option<mailcraft_time::Timestamp>,
+    reminder: Reminder,
+}
+
 #[derive(Default)]
 pub struct State {
     /// What is due and neither dismissed nor put off, soonest first.
     pub(crate) showing: Vec<Reminder>,
     /// Occurrences already raised in this run when the owner chose to retain them.
-    raised: Vec<(Reminder, Option<mailcraft_time::Timestamp>)>,
+    raised: Vec<Raised>,
     opening: u64,
     looked_keep: bool,
     /// The follow-up reminders of messages that are showing (#948): raised by
@@ -219,9 +227,11 @@ fn refresh(app: &mut MailApp) {
         app.reminders.raised.clear();
     }
     let mut retained = Vec::new();
-    for (old, at) in std::mem::take(&mut app.reminders.raised) {
-        if let Some(r) = retained_reminder(&app.session, &old, at) {
-            let (before, after) = (key_of(app, &old), key_of(app, &r));
+    for Raised { original, instant, mut reminder } in std::mem::take(&mut app.reminders.raised) {
+        let before = key_of(app, &reminder);
+        reminder.event = original;
+        if let Some(r) = retained_reminder(&app.session, &reminder, instant) {
+            let after = key_of(app, &r);
             if before != after {
                 if let Some(until) = app.reminders.snoozed.remove(&before) {
                     app.reminders.snoozed.insert(after.clone(), until);
@@ -230,32 +240,27 @@ fn refresh(app: &mut MailApp) {
                     app.reminders.announced.insert(after);
                 }
             }
-            retained.push(r);
+            retained.push(Raised { original, instant, reminder: r });
         }
     }
     let dismissed = |r: &Reminder| app.ui.dismissed_reminders.contains(&key_of(app, r)) || app.ui.dismissed_reminders.contains(&old_key(r));
     let due = due_reminders(&app.session, app.session.local_now()).into_iter().filter(|r| !dismissed(r));
     let candidates: Vec<Reminder> = if keep {
-        let mut raised: Vec<Reminder> = retained.into_iter().filter(|r| !dismissed(r)).collect();
-        let mut keys: HashSet<_> = raised.iter().map(|r| key_of(app, r)).collect();
+        let mut raised: Vec<Raised> = retained.into_iter().filter(|r| !dismissed(&r.reminder)).collect();
+        let mut keys: HashSet<_> = raised.iter().map(|r| key_of(app, &r.reminder)).collect();
         // When the list is full, new reminders are still shown within the usual time window.
         let mut current = Vec::new();
         for r in due.filter(|r| keys.insert(key_of(app, r))) {
             if raised.len() < MAX_RAISED {
-                raised.push(r);
+                let instant = (!r.all_day).then(|| app.session.instant_of(r.start));
+                raised.push(Raised { original: r.event, instant, reminder: r });
             } else {
                 current.push(r);
             }
         }
-        current.extend(raised.iter().cloned());
+        current.extend(raised.iter().map(|r| r.reminder.clone()));
         current.sort_by_key(|r| (r.start, r.event));
-        app.reminders.raised = raised
-            .into_iter()
-            .map(|r| {
-                let at = (!r.all_day).then(|| app.session.instant_of(r.start));
-                (r, at)
-            })
-            .collect();
+        app.reminders.raised = raised;
         current
     } else {
         due.collect()
