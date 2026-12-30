@@ -501,8 +501,8 @@ fn a_new_reminder_is_shown_even_when_the_retained_list_is_full() {
     assert_eq!(app.reminders.raised.len(), MAX_RAISED);
     app.session.clock.now = Some(now);
     let mut event = invitation("new while full", "");
-    event.start = mailcraft_time::DateTime::from_timestamp(now, 0);
-    event.end = event.start.add_minutes(30);
+    event.start = mailcraft_time::DateTime::from_timestamp(NOW - 3600, 0);
+    event.end = mailcraft_time::DateTime::from_timestamp(now + 1800, 0);
     let id = app.session.mailbox.add_event(event).unwrap();
     refresh(&mut app);
     assert_eq!(app.reminders.raised.len(), MAX_RAISED);
@@ -528,4 +528,75 @@ fn replacing_a_mailbox_forgets_its_retained_occurrences() {
     refresh(&mut app);
     assert!(app.reminders.raised.is_empty());
     assert!(app.reminders.showing.is_empty());
+}
+
+/// Carried to another time zone with the window minimized, the calendar is read by the new clock
+/// before its server is told anything or a download is taken in.
+#[test]
+fn a_minimized_window_follows_the_time_zone() {
+    let mut app = app();
+    let zone = |name: &str| mailcraft_time::Zone::named(name);
+    (app.session.clock.offset, app.session.clock.zone) = (None, zone("America/Chicago"));
+    app.session.settle_zone();
+    let made = app.execute("calendar.new", json!({"title": "Lunch", "start": "2026-10-13T12:00", "end": "2026-10-13T13:00"})).unwrap();
+    let lunch = made["id"].as_u64().unwrap();
+    app.session.clock.zone = zone("Europe/London");
+    logic_only(&egui::Context::default(), &mut app);
+    assert_eq!(app.session.mailbox.zone, "Europe/London");
+    assert_eq!(app.session.mailbox.event(lunch).unwrap().start.hour, 18);
+}
+
+#[test]
+fn a_retained_occurrence_follows_an_edit_but_not_a_reschedule() {
+    let mut app = app();
+    app.session.prefs.keep_calendar_reminders = true;
+    only(&mut app, Vec::new());
+    let series = app
+        .execute(
+            "calendar.new",
+            json!({
+                "title":"Weekly", "start":"2026-10-14T16:00", "end":"2026-10-14T16:30",
+                "recurrence":{"freq":"weekly"}, "reminder":15
+            }),
+        )
+        .unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    refresh(&mut app);
+    app.session.clock.now = Some(NOW + 2 * 86_400);
+    let id = app
+        .execute(
+            "calendar.edit",
+            json!({
+                "id":series,"occurrence":"2026-10-14","title":"Updated","location":"Main hall"
+            }),
+        )
+        .unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    refresh(&mut app);
+    assert_eq!(app.reminders.showing.len(), 1);
+    let r = &app.reminders.showing[0];
+    assert_eq!((r.event, r.title.as_str(), r.location.as_str()), (id, "Updated", "Main hall"));
+    app.execute("calendar.edit", json!({"id":id,"start":"2026-10-14T17:00","end":"2026-10-14T17:30"})).unwrap();
+    refresh(&mut app);
+    assert!(app.reminders.showing.is_empty());
+}
+
+#[test]
+fn an_overdue_reminder_follows_the_display_zone() {
+    let mut app = app();
+    app.session.prefs.keep_calendar_reminders = true;
+    only(&mut app, Vec::new());
+    (app.session.clock.offset, app.session.clock.zone) = (None, mailcraft_time::Zone::named("America/Chicago"));
+    app.session.settle_zone();
+    app.execute("calendar.new", json!({"title":"Lunch", "start":"2026-10-14T11:00","end":"2026-10-14T12:00","reminder":15})).unwrap();
+    refresh(&mut app);
+    assert_eq!(app.reminders.showing.len(), 1);
+    app.session.clock.now = Some(NOW + 2 * 86_400);
+    app.session.clock.zone = mailcraft_time::Zone::named("Europe/London");
+    app.session.settle_zone();
+    refresh(&mut app);
+    assert_eq!(app.reminders.showing.len(), 1);
+    assert_eq!(app.reminders.showing[0].start.hour, 17);
 }

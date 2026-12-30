@@ -3,7 +3,9 @@
 //! Reminders that fire: a small window listing the events whose reminder time has come, with
 //! Dismiss and Snooze, as the incumbent has. What is due is the engine's answer
 //! (`view::due_reminders`); what was dismissed is kept with the window's settings, what was put
-//! off only for this run.
+//! off only for this run. The server that keeps a Microsoft account's events is told of both
+//! (`calendar.dismissReminder`, `calendar.snoozeReminder`, #2860), so that Outlook on the owner's
+//! other devices doesn't raise the reminder again.
 //!
 //! The window is drawn in a pass of its own (a deferred viewport), not inside the main window's:
 //! a compositor gives a minimized window no frames (KDE Plasma and others on Wayland), and the
@@ -15,8 +17,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use egui::{Align2, Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
+use mailcraft_engine::cmd::calendar_reminders;
 use mailcraft_engine::cmd::view::{Reminder, due_reminders, retained_reminder};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::theme::{Tokens, regular, semibold};
 use crate::widgets::{plain_button, primary_button, primary_button_width};
@@ -42,7 +45,7 @@ pub struct State {
     /// What is due and neither dismissed nor put off, soonest first.
     pub(crate) showing: Vec<Reminder>,
     /// Occurrences already raised in this run when the owner chose to retain them.
-    raised: Vec<Reminder>,
+    raised: Vec<(Reminder, Option<mailcraft_time::Timestamp>)>,
     opening: u64,
     looked_keep: bool,
     /// The follow-up reminders of messages that are showing (#948): raised by
@@ -215,11 +218,25 @@ fn refresh(app: &mut MailApp) {
     if !keep {
         app.reminders.raised.clear();
     }
+    let mut retained = Vec::new();
+    for (old, at) in std::mem::take(&mut app.reminders.raised) {
+        if let Some(r) = retained_reminder(&app.session, &old, at) {
+            let (before, after) = (key_of(app, &old), key_of(app, &r));
+            if before != after {
+                if let Some(until) = app.reminders.snoozed.remove(&before) {
+                    app.reminders.snoozed.insert(after.clone(), until);
+                }
+                if app.reminders.announced.remove(&before) {
+                    app.reminders.announced.insert(after);
+                }
+            }
+            retained.push(r);
+        }
+    }
     let dismissed = |r: &Reminder| app.ui.dismissed_reminders.contains(&key_of(app, r)) || app.ui.dismissed_reminders.contains(&old_key(r));
     let due = due_reminders(&app.session, app.session.local_now()).into_iter().filter(|r| !dismissed(r));
     let candidates: Vec<Reminder> = if keep {
-        let mut raised: Vec<Reminder> =
-            app.reminders.raised.iter().filter_map(|r| retained_reminder(&app.session, r)).filter(|r| !dismissed(r)).collect();
+        let mut raised: Vec<Reminder> = retained.into_iter().filter(|r| !dismissed(r)).collect();
         let mut keys: HashSet<_> = raised.iter().map(|r| key_of(app, r)).collect();
         // When the list is full, new reminders are still shown within the usual time window.
         let mut current = Vec::new();
@@ -232,7 +249,13 @@ fn refresh(app: &mut MailApp) {
         }
         current.extend(raised.iter().cloned());
         current.sort_by_key(|r| (r.start, r.event));
-        app.reminders.raised = raised;
+        app.reminders.raised = raised
+            .into_iter()
+            .map(|r| {
+                let at = (!r.all_day).then(|| app.session.instant_of(r.start));
+                (r, at)
+            })
+            .collect();
         current
     } else {
         due.collect()
@@ -258,7 +281,13 @@ fn mail_rows(app: &MailApp) -> Vec<MailRow> {
             let m = mb.message(id)?;
             let f = m.follow_up?;
             let sent = mb.folder(m.folder).is_some_and(|x| matches!(x.kind, mailcraft_model::FolderKind::Sent | mailcraft_model::FolderKind::Outbox));
-            let who = if sent { m.to.iter().chain(&m.cc).map(|a| a.display()).collect::<Vec<_>>().join(", ") } else { m.from.display().to_string() };
+            // As names are shown (#454); the first fifty people fill more than the row.
+            let shown = |a: &mailcraft_model::Address| a.shown_name(mailcraft_engine::columns::SHOWN_NAME);
+            let who = if sent {
+                m.to.iter().chain(&m.cc).take(50).map(shown).filter(|n| !n.is_empty()).collect::<Vec<_>>().join(", ")
+            } else {
+                shown(&m.from)
+            };
             Some(MailRow {
                 id,
                 subject: m.subject.clone(),
@@ -277,12 +306,49 @@ fn anything(app: &MailApp) -> bool {
     !app.reminders.showing.is_empty() || !app.reminders.mail.is_empty()
 }
 
+/// The reminders `one` names (an event and its occurrence), or all that are showing.
+fn named(app: &MailApp, one: Option<(u64, &str)>) -> Vec<(u64, String)> {
+    match one {
+        Some((event, occurrence)) => vec![(event, occurrence.to_string())],
+        None => app.reminders.showing.iter().map(|r| (r.event, r.start.iso())).collect(),
+    }
+}
+
+/// Tell the servers that keep these reminders' events what the owner did with them (#2860), so
+/// that Outlook on the owner's other devices does the same: `command` for each event of a
+/// Microsoft account's own calendars, with `extra` params. The rest are kept on this computer
+/// only, as they always were. Never for an agent: the owner's reminders are the owner's (the
+/// commands are refused to one).
+fn tell_servers(app: &mut MailApp, command: &str, named: &[(u64, String)], extra: Option<(&str, Value)>) {
+    if app.session.agent.is_some() {
+        return;
+    }
+    let told = |event: &u64| calendar_reminders::told_to_server(&app.session, *event);
+    let list: Vec<Value> = named
+        .iter()
+        .filter(|(event, _)| told(event))
+        .take(MAX_RAISED + calendar_reminders::MAX_NAMED)
+        .map(|(event, occurrence)| json!({"event": event, "occurrence": occurrence}))
+        .collect();
+    // Dismiss All and Snooze All can cover more than one bounded command.
+    for batch in list.chunks(calendar_reminders::MAX_NAMED) {
+        let mut params = serde_json::Map::new();
+        params.insert("reminders".into(), Value::Array(batch.to_vec()));
+        if let Some((name, value)) = extra.as_ref() {
+            params.insert((*name).into(), value.clone());
+        }
+        // (Hidden here all the same: what the server makes of it changes nothing on this computer.)
+        if let Err(e) = app.execute(command, Value::Object(params)) {
+            log::info!("reminders: {command} wasn't noted for the server: {e}");
+        }
+    }
+}
+
 /// Dismiss one reminder (`event` and `occurrence`), or all that are showing.
 pub fn dismiss(app: &mut MailApp, one: Option<(u64, &str)>) -> usize {
-    let keys: Vec<String> = match one {
-        Some((event, occurrence)) => vec![key(app, event, occurrence)],
-        None => app.reminders.showing.iter().map(|r| key_of(app, r)).collect(),
-    };
+    let named = named(app, one);
+    let keys: Vec<String> = named.iter().map(|(event, occurrence)| key(app, *event, occurrence)).collect();
+    tell_servers(app, "calendar.dismissReminder", &named, None);
     let mut n = keys.len();
     for k in keys {
         if !app.ui.dismissed_reminders.contains(&k) {
@@ -303,20 +369,33 @@ pub fn dismiss(app: &mut MailApp, one: Option<(u64, &str)>) -> usize {
     // full retained list as well as today's reminders that did not fit in it.
     refresh(app);
     let extra = app.ui.dismissed_reminders.len().saturating_sub(REMEMBERED);
-    app.ui.dismissed_reminders.drain(..extra);
+    if extra > 0 {
+        // Keep still-due keys ahead of expired ones, even for an ongoing event that
+        // sorted before all 400 retained reminders when the owner chose Dismiss All.
+        let due: HashSet<_> = due_reminders(&app.session, app.session.local_now()).iter().flat_map(|r| [key_of(app, r), old_key(r)]).collect();
+        app.ui.dismissed_reminders.sort_by_key(|key| due.contains(key));
+        app.ui.dismissed_reminders.drain(..extra);
+    }
     if !anything(app) {
         app.reminders.asked_for = false;
     }
     n
 }
 
-/// Put one reminder, or all that are showing, off for `minutes`.
+/// Put one reminder, or all that are showing, off for `minutes`: the owner's Snooze, which the
+/// servers are told of.
 pub fn snooze(app: &mut MailApp, one: Option<(u64, &str)>, minutes: u64) -> usize {
+    let named = named(app, one);
+    tell_servers(app, "calendar.snoozeReminder", &named, Some(("minutes", json!(minutes.clamp(1, 10_080)))));
+    put_off(app, one, minutes)
+}
+
+/// [`snooze`] on this computer only: closing the window is no answer to a reminder, and no server
+/// is told of it. Told, it would ring again on every device of the owner's, also what they had put
+/// off for longer or dismissed on another one since.
+fn put_off(app: &mut MailApp, one: Option<(u64, &str)>, minutes: u64) -> usize {
     let until = now_ms() + minutes.clamp(1, 10_080) as f64 * 60_000.0;
-    let keys: Vec<String> = match one {
-        Some((event, occurrence)) => vec![key(app, event, occurrence)],
-        None => app.reminders.showing.iter().map(|r| key_of(app, r)).collect(),
-    };
+    let keys: Vec<String> = named(app, one).iter().map(|(event, occurrence)| key(app, *event, occurrence)).collect();
     let mut n = keys.len();
     for k in keys {
         // Due again once the time is up: told of again then.
@@ -458,13 +537,13 @@ fn apply(app: &mut MailApp, ctx: &egui::Context) {
                     app.status(e);
                 }
             }
-            // Closing the window puts what is showing off for a while; it comes back, as a
-            // reminder should.
+            // Closing the window puts what is showing off for a while, on this computer only; it
+            // comes back, as a reminder should.
             Action::Close => {
                 if !anything(app) {
                     app.reminders.asked_for = false;
                 } else {
-                    let _ = app.execute("ui.snoozeReminders", json!({"minutes": 5}));
+                    put_off(app, None, 5);
                 }
             }
         }
@@ -860,3 +939,7 @@ mod tests {
         open(&mut app, daily, at(Date::new(9999, 12, 31).unwrap(), 23, 59));
     }
 }
+
+#[cfg(test)]
+#[path = "reminders_server_tests.rs"]
+mod server_tests;
