@@ -211,6 +211,7 @@ fn a_cancelled_renewal_after_a_refused_token_may_be_tried_again() {
     let id = own_account(&mut a);
     let (_kept, rx) = std::sync::mpsc::channel();
     a.signing_in = Some(crate::SigningIn {
+        refresh_refused: Default::default(),
         graph: false,
         favorites: false,
         quiet: true,
@@ -220,6 +221,7 @@ fn a_cancelled_renewal_after_a_refused_token_may_be_tried_again() {
         sync: false,
         browser: true,
         opening: a.session.openings(),
+        client: String::new(),
         rx,
         cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     });
@@ -241,6 +243,7 @@ fn a_renewal_that_cant_start_leaves_another_accounts_retry_alone() {
     let second = a.execute("account.add", v).unwrap()["id"].as_u64().unwrap();
     let (_kept, rx) = std::sync::mpsc::channel();
     a.signing_in = Some(crate::SigningIn {
+        refresh_refused: Default::default(),
         graph: false,
         favorites: false,
         quiet: true,
@@ -250,6 +253,7 @@ fn a_renewal_that_cant_start_leaves_another_accounts_retry_alone() {
         sync: false,
         browser: false,
         opening: a.session.openings(),
+        client: String::new(),
         rx,
         cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     });
@@ -270,8 +274,9 @@ fn end_run(a: &mut MailApp, account: Id, refused: bool, called_off: bool) {
     let (tx, rx) = std::sync::mpsc::channel();
     let email = a.session.mailbox.account(account).unwrap().email.clone();
     let errors = if refused { vec!["The server refused the sign-in".to_string()] } else { Vec::new() };
-    tx.send(mailcraft_model::sync::SyncResult { account, email, errors, ..Default::default() }).unwrap();
+    tx.send(mailcraft_model::sync::SyncResult { account, email, errors, auth_refused: refused.then_some(true), ..Default::default() }).unwrap();
     a.sync_run = Some((account, None, called_off, true));
+    a.sync_signer = a.signer(account);
     a.sync_rx = Some(crate::MailRun::Imap { account, opening: a.session.openings(), rx });
     a.poll_sync();
     assert!(a.sync_rx.is_none(), "the run didn't end");

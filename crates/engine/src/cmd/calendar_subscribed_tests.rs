@@ -502,6 +502,47 @@ fn events_without_a_uid_whose_titles_differ_only_in_what_is_tidied_away_are_one_
     assert_eq!(s.mailbox.events, before);
 }
 
+/// What of a calendar on the web can't be kept is said once; and a copy that an earlier version read is
+/// asked for whole, once, whether the file changed or not, its events staying the same ones.
+#[test]
+fn a_series_that_cannot_be_kept_is_said_once_and_an_earlier_reading_is_made_again() {
+    let mut s = session();
+    let id = subscribe(&mut s);
+    let file = ics(&[("a", "Training", "20261116T180000Z"), ("b", "Accounts", "20261130T180000Z"), ("c", "Final", "20261120T180000Z")])
+        .replace("UID:a\r\n", "UID:a\r\nRRULE:FREQ=MONTHLY;BYMONTHDAY=2,16\r\n")
+        .replace("UID:b\r\n", "UID:b\r\nRRULE:FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1\r\n");
+    let short = json!([
+        "Accounts: shown on the first day only. How it repeats can't be kept.",
+        "Training: shown on some of its days only. How it repeats can't be kept."
+    ]);
+    assert_eq!(came(&mut s, id, &file, "\"v1\"")["messages"], short);
+    // Another version of the file, with something else changed.
+    assert_eq!(came(&mut s, id, &file.replace("SUMMARY:Final", "SUMMARY:Cup final"), "\"v2\"")["messages"], json!([]));
+    let asked = |s: &mut Session| s.run("sync.subscriptionRequest", &json!({"all": true})).unwrap()["requests"][0]["etag"].clone();
+    assert_eq!(asked(&mut s), "\"v2\"");
+    // One that happened once begins to repeat, and one is no longer kept whole.
+    // (Without a zone, which a series would keep, it is otherwise the same event.)
+    let file = file.replace("20261120T180000Z", "20261120T180000");
+    let hourly = file.replace("UID:c\r\n", "UID:c\r\nRRULE:FREQ=HOURLY\r\n");
+    let said = json!(["Final: shown on the first day only. How it repeats can't be kept."]);
+    assert_eq!(came(&mut s, id, &file, "\"v2\"")["messages"], json!([]));
+    assert_eq!(came(&mut s, id, &hourly, "\"v2\"")["messages"], said);
+    assert_eq!(came(&mut s, id, &hourly, "\"v2\"")["messages"], json!([]));
+
+    // As it was read before.
+    let training = id_of(&s, id, "Training");
+    let right = s.mailbox.event(training).unwrap().clone();
+    s.mailbox.event_mut(training).unwrap().recurrence = Some(mailcraft_model::Recurrence::every(mailcraft_model::Freq::Monthly));
+    let accounts = id_of(&s, id, "Accounts");
+    s.mailbox.event_mut(accounts).unwrap().first_only = false;
+    s.mailbox.calendars.iter_mut().find(|c| c.id == id).unwrap().subscription.as_mut().unwrap().reader = 0;
+    assert_eq!(asked(&mut s), "");
+    let said = came(&mut s, id, &file, "\"v2\"");
+    assert_eq!((said["messages"].clone(), said["added"].as_u64(), said["removed"].as_u64()), (short, Some(0), Some(0)));
+    assert_eq!(s.mailbox.event(training), Some(&right));
+    assert_eq!(asked(&mut s), "\"v2\"");
+}
+
 /// A cached subscription event with no alarm, as old versions stored all feed events.
 fn cached_reminder_event(s: &mut Session, calendar: Id, minutes: i64) -> Id {
     let start = s.local_now().add_minutes(minutes);
@@ -552,6 +593,10 @@ fn opted_in_feed_alarms_are_retained_bounded_and_preferred_over_the_fallback() {
     assert_eq!(after["requests"][0]["etag"], "", "enabling asks for a full copy of the feed");
     assert_eq!(after["requests"][0]["lastModified"], "");
     came(&mut s, id, file, "v2");
+    let refreshed = s.mailbox.calendar(id).unwrap().subscription.as_ref().unwrap();
+    assert_eq!(refreshed.reader, mailcraft_ical::READER);
+    let next = s.run("sync.subscriptionRequest", &json!({"all": true})).unwrap();
+    assert_eq!(next["requests"][0]["etag"], "v2", "normal conditional requests resume after reading the alarms");
     let with_alarm = s.mailbox.events.values().find(|e| e.calendar == id && e.uid == "alarm").unwrap().id;
     let without_alarm = s.mailbox.events.values().find(|e| e.calendar == id && e.uid == "plain").unwrap().id;
     assert_eq!(s.mailbox.event(with_alarm).unwrap().reminder_minutes, Some(5));
@@ -624,9 +669,39 @@ fn an_enabled_subscription_reminder_can_stay_visible_after_the_normal_reminder_w
     let raised = due_reminders(&s, s.local_now()).into_iter().find(|r| r.event == event).unwrap();
     s.clock.now = Some(NOW + 2 * 86_400);
     assert!(!due_reminders(&s, s.local_now()).iter().any(|r| r.event == event));
-    assert!(retained_reminder(&s, &raised).is_some());
+    assert!(retained_reminder(&s, &raised, None).is_some());
     s.run("calendar.subscriptionSettings", &json!({"id": calendar, "reminderMinutes": null})).unwrap();
-    assert!(retained_reminder(&s, &raised).is_none());
+    assert!(retained_reminder(&s, &raised, None).is_none());
     s.run("calendar.subscriptionSettings", &json!({"id": calendar, "reminderMinutes": 15})).unwrap();
-    assert!(retained_reminder(&s, &raised).is_none(), "a new activation does not revive an old reminder");
+    assert!(retained_reminder(&s, &raised, None).is_none(), "a new activation does not revive an old reminder");
+}
+
+#[test]
+fn a_busy_subscription_leaves_room_for_the_owners_later_appointment() {
+    let mut s = session();
+    let own = s.mailbox.default_calendar().unwrap();
+    let calendar = subscribe(&mut s);
+    for minutes in 1..=120 {
+        cached_reminder_event(&mut s, calendar, minutes);
+    }
+    let appointment = cached_reminder_event(&mut s, own, 121);
+    s.mailbox.event_mut(appointment).unwrap().reminder_minutes = Some(180);
+    s.run("calendar.subscriptionSettings", &json!({"id": calendar, "reminderMinutes": 180})).unwrap();
+    let due = crate::cmd::view::due_reminders(&s, s.local_now());
+    assert_eq!(due.len(), 100);
+    assert!(due.iter().any(|row| row.event == appointment));
+    assert!(due.iter().any(|row| s.mailbox.event(row.event).unwrap().calendar == calendar));
+    assert!(due.windows(2).all(|rows| rows[0].start <= rows[1].start));
+}
+
+#[test]
+fn the_agent_question_names_reminder_changes_without_revealing_the_feed_address() {
+    let mut s = session();
+    let calendar = subscribe(&mut s);
+    let describe = |params| crate::agent::describe(&s, "calendar.subscriptionSettings", &params);
+    let enable = describe(json!({"id": calendar, "reminderMinutes": 0, "address": ADDRESS, "intervalMinutes": 60}));
+    assert!(enable.contains("turn reminders on") && enable.contains("0 minutes"));
+    assert!(enable.contains("address") && enable.contains("how often") && !enable.contains(SECRET));
+    assert!(describe(json!({"id": calendar, "reminderMinutes": null})).contains("turn reminders off"));
+    assert!(!describe(json!({"id": calendar, "intervalMinutes": 60})).contains("reminders"));
 }
