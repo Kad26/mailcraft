@@ -44,6 +44,8 @@ const FOOT_GAP: f32 = 12.0;
 /// off. A later Undo can then show the series again, with the same snooze.
 struct Raised {
     original: u64,
+    // Remember the identity used before a server acknowledgement changed it.
+    key: String,
     instant: Option<mailcraft_time::Timestamp>,
     reminder: Reminder,
 }
@@ -227,9 +229,12 @@ fn refresh(app: &mut MailApp) {
         app.reminders.raised.clear();
     }
     let mut retained = Vec::new();
-    for Raised { original, instant, mut reminder } in std::mem::take(&mut app.reminders.raised) {
-        let before = key_of(app, &reminder);
-        reminder.event = original;
+    for Raised { original, key: before, instant, mut reminder } in std::mem::take(&mut app.reminders.raised) {
+        // Once followed, a split appointment survives both eviction of the bounded
+        // edit link and deletion of the series. Undo removes the appointment itself.
+        if app.session.mailbox.event(reminder.event).is_none() {
+            reminder.event = original;
+        }
         if let Some(r) = retained_reminder(&app.session, &reminder, instant) {
             let after = key_of(app, &r);
             if before != after {
@@ -237,10 +242,10 @@ fn refresh(app: &mut MailApp) {
                     app.reminders.snoozed.insert(after.clone(), until);
                 }
                 if app.reminders.announced.remove(&before) {
-                    app.reminders.announced.insert(after);
+                    app.reminders.announced.insert(after.clone());
                 }
             }
-            retained.push(Raised { original, instant, reminder: r });
+            retained.push(Raised { original, key: after, instant, reminder: r });
         }
     }
     let dismissed = |r: &Reminder| app.ui.dismissed_reminders.contains(&key_of(app, r)) || app.ui.dismissed_reminders.contains(&old_key(r));
@@ -253,7 +258,7 @@ fn refresh(app: &mut MailApp) {
         for r in due.filter(|r| keys.insert(key_of(app, r))) {
             if raised.len() < MAX_RAISED {
                 let instant = (!r.all_day).then(|| app.session.instant_of(r.start));
-                raised.push(Raised { original: r.event, instant, reminder: r });
+                raised.push(Raised { original: r.event, key: key_of(app, &r), instant, reminder: r });
             } else {
                 current.push(r);
             }
