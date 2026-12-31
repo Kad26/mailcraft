@@ -904,11 +904,26 @@ fn shown_html(m: &Message) -> Option<&str> {
     envs.iter().any(shows).then_some(html)
 }
 
+/// A generated preview belongs to the received MIME layout alone. In the new
+/// message the quote either draws the picture by CID or leaves an ordinary file.
+/// Preserve unrelated attachments (e.g. calendar parts) exactly as before.
+fn composed_part(part: &Attachment, drawn: bool) -> Attachment {
+    let mut copy = part.clone();
+    if drawn {
+        copy.inline = true;
+    } else if copy.body_preview {
+        copy.inline = false;
+        copy.content_id.clear();
+    }
+    copy.body_preview = false;
+    copy
+}
+
 /// The pictures of `m` that `html`, its quote in a reply, refers to. (The quote has left out those
 /// the original hides; every one it kept goes with it.)
 fn shown_pictures(m: &Message, html: &str) -> Vec<Attachment> {
     let ids = mailcraft_model::shown::asked_ids(html);
-    m.attachments.iter().filter(|a| mailcraft_model::shown::shown_in_place(&ids, a)).cloned().collect()
+    m.attachments.iter().filter(|a| mailcraft_model::shown::shown_in_place(&ids, a)).map(|a| composed_part(a, true)).collect()
 }
 
 /// Partition a quoted original once, while opening it: only the actual parts the HTML
@@ -920,9 +935,9 @@ fn quoted_parts(m: &Message, html: &str) -> (Vec<Attachment>, Vec<Attachment>) {
     let mut files = Vec::new();
     for (index, part) in m.attachments.iter().enumerate() {
         if drawn.contains(&index) {
-            pictures.push(Attachment { inline: true, ..part.clone() });
+            pictures.push(composed_part(part, true));
         } else {
-            files.push(part.clone());
+            files.push(composed_part(part, false));
         }
     }
     (pictures, files)
@@ -1151,7 +1166,7 @@ fn respond(s: &mut Session, v: &Value, mode: ComposeMode) -> CmdResult {
     // A line to write on, a blank one, then the signature above the original.
     let body = if sig.is_some() { format!("\n{}", body.strip_prefix('\n').unwrap_or(&body)) } else { body };
     if mode == ComposeMode::Forward && quote.is_none() {
-        attachments = m.attachments.clone();
+        attachments = m.attachments.iter().map(|a| composed_part(a, false)).collect();
     }
     let account = m.account;
     let mut c = Compose {

@@ -411,9 +411,32 @@ fn phone_inline_photo_stays_saveable_after_reopen_and_forward_respects_previews(
         assert_eq!(quote.pictures.len(), usize::from(show));
         assert_eq!(draft.attachments.len(), usize::from(!show));
         let part = quote.pictures.first().or_else(|| draft.attachments.first()).unwrap();
-        assert!(part.body_preview);
+        assert!(!part.body_preview);
         assert_eq!(part.data, expected);
-        assert_eq!(s.mailbox.message(id).unwrap().attachments[0].data, expected);
+        let check = |m: &mailcraft_model::Message| {
+            assert_eq!(m.attachments.len(), 1);
+            let part = &m.attachments[0];
+            assert!(!part.body_preview);
+            assert_eq!(part.inline, show);
+            assert_eq!(part.content_id.is_empty(), !show);
+            assert_eq!(part.data, expected);
+            assert_eq!(m.listed_attachments().count(), usize::from(!show));
+            assert_eq!(m.has_attachments(), !show);
+            assert_eq!(m.body.html.as_deref().unwrap().contains("cid:photo@example.org"), show);
+        };
+        run(&mut s, "compose.set", json!({"to": "recipient@example.org"}));
+        let draft_id = run(&mut s, "compose.saveDraft", json!({}))["draft"].as_u64().unwrap();
+        check(s.mailbox.message(draft_id).unwrap());
+        run(&mut s, "compose.close", json!({}));
+        run(&mut s, "mail.editDraft", json!({"id": draft_id}));
+        let sent_id = run(&mut s, "compose.send", json!({}))["id"].as_u64().unwrap();
+        let sent = s.mailbox.message(sent_id).unwrap();
+        check(sent);
+        let bytes = mailcraft_mime_model::write(sent, &mailcraft_mime_model::WriteOptions::default());
+        check(&mailcraft_mime_model::parse(&bytes));
+        let original = &s.mailbox.message(id).unwrap().attachments[0];
+        assert!(original.body_preview);
+        assert_eq!(original.data, expected);
         std::fs::remove_dir_all(owned()).unwrap();
     }
 }

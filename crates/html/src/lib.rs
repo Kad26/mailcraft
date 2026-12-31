@@ -29,6 +29,7 @@
 mod bg;
 mod bidi;
 mod blocks;
+pub mod cid;
 mod copied;
 #[doc(hidden)]
 pub mod corpus;

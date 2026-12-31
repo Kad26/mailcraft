@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Internet messages (RFC 5322 + MIME) to [`Message`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::{AUTH_AS, DIRECTIONALITY, MAX_AUTH_AS, is_results_aside};
@@ -380,19 +380,12 @@ impl Walk {
                 part.content_id = id;
             }
         }
-        // Match the model reader's PartIndex precedence: exact raw, exact decoded,
-        // then the earliest case-insensitive raw-or-decoded match. One img shows one part.
-        let mut exact = HashMap::new();
-        let mut folded = HashMap::new();
-        for (index, part) in self.attachments.iter().enumerate().filter(|(_, part)| !part.content_id.is_empty()) {
-            exact.entry(part.content_id.as_str()).or_insert(index);
-            folded.entry(cid_raw_key(&part.content_id)).or_insert(index);
-        }
+        let ids = mailcraft_html::cid::Index::new(self.attachments.iter().map(|part| part.content_id.as_str()));
         let mut shown: HashSet<usize> = images
             .iter()
             .filter_map(|block| {
                 let mailcraft_html::BlockKind::Image { src, .. } = &block.kind else { return None };
-                cid_attachment_index(src, &exact, &folded)
+                ids.find(src)
             })
             .collect();
         let mut combined = String::new();
@@ -403,7 +396,7 @@ impl Walk {
             combined.push_str(before);
             cursor = *at;
             let Some(part) = self.attachments.get(*index) else { continue };
-            let identity = exact.get(part.content_id.as_str()).copied().unwrap_or(*index);
+            let identity = ids.first(&part.content_id).unwrap_or(*index);
             if shown.insert(identity) {
                 previews.push(*index);
                 let source = format!("cid:{}", part.content_id);
@@ -500,7 +493,10 @@ impl Walk {
         // RFC 2046's mixed parts are displayed in order. Apple Mail also uses this
         // form for inline pictures between text parts, without an HTML img element.
         // Only an explicitly inline, locally carried picture becomes body content.
-        if matches!(parent, Parent::Mixed | Parent::MixedAlternative) && disposition.value == "inline" && supported_picture(&data) {
+        if matches!(parent, Parent::Mixed | Parent::MixedAlternative)
+            && disposition.value == "inline"
+            && mailcraft_html::cid::picture_kind(&data).is_some()
+        {
             let body = self.body.html.get_or_insert_with(|| self.body.text.as_deref().map(mailcraft_html::from_text).unwrap_or_default());
             self.body.mixed_pictures.push((body.len(), self.attachments.len()));
         }
@@ -683,51 +679,8 @@ pub(crate) fn is_media_type(t: &str) -> bool {
     t.split_once('/').is_some_and(|(kind, sub)| !kind.is_empty() && !sub.is_empty() && !sub.contains('/'))
 }
 
-fn supported_picture(data: &[u8]) -> bool {
-    data.starts_with(b"\x89PNG\r\n\x1a\n")
-        || data.starts_with(&[0xff, 0xd8, 0xff])
-        || data.starts_with(b"GIF87a")
-        || data.starts_with(b"GIF89a")
-        || (data.get(..4) == Some(b"RIFF".as_slice()) && data.get(8..12) == Some(b"WEBP".as_slice()))
-}
-
-fn cid_attachment_index(src: &str, exact: &HashMap<&str, usize>, folded: &HashMap<Vec<u8>, usize>) -> Option<usize> {
-    let src = src.trim();
-    src.get(..4).filter(|scheme| scheme.eq_ignore_ascii_case("cid:"))?;
-    let raw = src.get(4..)?.trim().trim_start_matches('<').trim_end_matches('>');
-    if raw.is_empty() || raw.len() > 998 {
-        return None;
-    }
-    let decoded = cid_decoded(raw);
-    exact
-        .get(raw)
-        .or_else(|| exact.get(decoded.as_str()))
-        .copied()
-        .or_else(|| [folded.get(&cid_raw_key(raw)), folded.get(&cid_raw_key(&decoded))].into_iter().flatten().min().copied())
-}
-
 fn cid_raw_key(value: &str) -> Vec<u8> {
     value.trim().trim_matches(['<', '>']).bytes().map(|byte| byte.to_ascii_lowercase()).collect()
-}
-
-fn cid_decoded(value: &str) -> String {
-    let value = value.trim().trim_matches(['<', '>']);
-    let mut decoded = Vec::with_capacity(value.len());
-    let mut bytes = value.as_bytes().iter().copied();
-    while let Some(byte) = bytes.next() {
-        if byte == b'%' {
-            let mut pair = bytes.clone();
-            if let (Some(hi), Some(lo)) = (pair.next(), pair.next())
-                && let (Some(hi), Some(lo)) = (char::from(hi).to_digit(16), char::from(lo).to_digit(16))
-            {
-                decoded.push((hi * 16 + lo) as u8);
-                bytes = pair;
-                continue;
-            }
-        }
-        decoded.push(byte);
-    }
-    String::from_utf8(decoded).unwrap_or_else(|_| value.to_string())
 }
 
 /// Undo a content transfer encoding; `7bit`, `8bit`, `binary` and anything unknown are the bytes themselves.
