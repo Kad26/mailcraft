@@ -586,6 +586,9 @@ fn a_retained_occurrence_follows_an_edit_but_not_a_reschedule() {
     app.execute("edit.redo", json!({})).unwrap();
     refresh(&mut app);
     assert_eq!(app.reminders.showing[0].event, id);
+    app.execute("calendar.delete", json!({"id":series,"scope":"series"})).unwrap();
+    refresh(&mut app);
+    assert_eq!(app.reminders.showing[0].event, id);
     app.execute("calendar.edit", json!({"id":id,"start":"2026-10-14T17:00","end":"2026-10-14T17:30"})).unwrap();
     refresh(&mut app);
     assert!(app.reminders.showing.is_empty());
@@ -607,4 +610,27 @@ fn an_overdue_reminder_follows_the_display_zone() {
     refresh(&mut app);
     assert_eq!(app.reminders.showing.len(), 1);
     assert_eq!(app.reminders.showing[0].start.hour, 17);
+}
+
+#[test]
+fn server_confirmation_keeps_the_snooze_and_announcement_key() {
+    let mut app = app();
+    app.session.prefs.keep_calendar_reminders = true;
+    only(&mut app, Vec::new());
+    let id = app.execute("calendar.new", json!({"title":"Lunch","start":"2026-10-14T16:00","end":"2026-10-14T16:30","reminder":15})).unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    refresh(&mut app);
+    let start = app.reminders.showing[0].start.iso();
+    let before = key(&app, id, &start);
+    assert_eq!(snooze(&mut app, Some((id, &start)), 10), 1);
+    app.reminders.announced.insert(before.clone());
+    app.session.mailbox.event_mut(id).unwrap().origin.id = "confirmed".into();
+    let after = key(&app, id, &start);
+    assert_ne!(before, after);
+    refresh(&mut app);
+    assert!(app.reminders.showing.is_empty());
+    assert!(app.reminders.snoozed.contains_key(&after));
+    assert!(app.reminders.announced.contains(&after));
+    assert!(!app.reminders.announced.contains(&before));
 }
