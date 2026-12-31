@@ -238,10 +238,13 @@ fn refresh(app: &mut MailApp) {
         if let Some(r) = retained_reminder(&app.session, &reminder, instant) {
             let after = key_of(app, &r);
             if before != after {
+                // A command can snooze under the new key before this refresh.
+                // Keep its deadline and its request to announce again when due.
+                let already_snoozed = app.reminders.snoozed.contains_key(&after);
                 if let Some(until) = app.reminders.snoozed.remove(&before) {
-                    app.reminders.snoozed.insert(after.clone(), until);
+                    app.reminders.snoozed.entry(after.clone()).or_insert(until);
                 }
-                if app.reminders.announced.remove(&before) {
+                if app.reminders.announced.remove(&before) && !already_snoozed {
                     app.reminders.announced.insert(after.clone());
                 }
             }

@@ -634,3 +634,24 @@ fn server_confirmation_keeps_the_snooze_and_announcement_key() {
     assert!(app.reminders.announced.contains(&after));
     assert!(!app.reminders.announced.contains(&before));
 }
+
+#[test]
+fn a_new_snooze_before_refresh_supersedes_the_pre_confirmation_deadline() {
+    let mut app = app();
+    app.session.prefs.keep_calendar_reminders = true;
+    only(&mut app, Vec::new());
+    let id = app.execute("calendar.new", json!({"title":"Lunch","start":"2026-10-14T16:00","end":"2026-10-14T16:30","reminder":15})).unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    refresh(&mut app);
+    let start = app.reminders.showing[0].start.iso();
+    let before = key(&app, id, &start);
+    assert_eq!(snooze(&mut app, Some((id, &start)), 10), 1);
+    app.session.mailbox.event_mut(id).unwrap().origin.id = "confirmed".into();
+    let after = key(&app, id, &start);
+    let earliest = now_ms() + 60.0 * 60_000.0;
+    assert_eq!(snooze(&mut app, Some((id, &start)), 60), 1);
+    assert!(app.reminders.snoozed[&after] >= earliest);
+    assert!(!app.reminders.snoozed.contains_key(&before));
+    assert!(!app.reminders.announced.contains(&after));
+}
