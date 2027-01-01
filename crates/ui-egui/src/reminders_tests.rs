@@ -524,6 +524,13 @@ fn replacing_a_mailbox_forgets_its_retained_occurrences() {
     app.session.clock.now = Some(NOW + 2 * 86_400);
     refresh(&mut app);
     assert!(app.reminders.showing.iter().any(|r| r.event == id));
+    let refused: Result<(), ()> = app.session.all_or_nothing(|s| {
+        s.replace_mailbox(s.mailbox.clone(), None);
+        Err(())
+    });
+    assert!(refused.is_err());
+    refresh(&mut app);
+    assert!(app.reminders.showing.iter().any(|r| r.event == id));
     app.session.replace_mailbox(app.session.mailbox.clone(), None);
     refresh(&mut app);
     assert!(app.reminders.raised.is_empty());
@@ -683,4 +690,30 @@ fn dismiss_all_keeps_due_occurrences_beyond_the_first_hundred() {
         refresh(&mut app);
         assert!(app.reminders.showing.is_empty());
     }
+}
+
+#[test]
+fn dismiss_before_refresh_follows_a_split_calendar_occurrence() {
+    let mut app = app();
+    app.session.prefs.keep_calendar_reminders = true;
+    only(&mut app, Vec::new());
+    let series = app
+        .execute(
+            "calendar.new",
+            json!({
+                "title":"Weekly","start":"2026-10-14T16:00","end":"2026-10-14T16:30","recurrence":{"freq":"weekly"},"reminder":15
+            }),
+        )
+        .unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    refresh(&mut app);
+    let start = app.reminders.showing[0].start.iso();
+    app.session.clock.now = Some(NOW + 2 * 86_400);
+    let id = app.execute("calendar.edit", json!({"id":series,"occurrence":"2026-10-14","title":"Updated"})).unwrap()["id"].as_u64().unwrap();
+    let result = app.execute("ui.dismissReminder", json!({"event":series,"occurrence":start})).unwrap();
+    assert_eq!(result["dismissed"], 1);
+    assert!(app.reminders.showing.is_empty());
+    assert!(app.reminders.raised.is_empty());
+    assert!(app.ui.dismissed_reminders.contains(&key(&app, id, &start)));
 }

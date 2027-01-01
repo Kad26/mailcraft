@@ -219,7 +219,7 @@ pub fn tick(app: &mut MailApp, ctx: &egui::Context) {
 fn refresh(app: &mut MailApp) {
     let now = now_ms();
     app.reminders.snoozed.retain(|_, until| *until > now);
-    let opening = app.session.openings();
+    let opening = app.session.reminder_opening();
     if app.reminders.opening != opening {
         app.reminders.opening = opening;
         app.reminders.raised.clear();
@@ -239,6 +239,13 @@ fn refresh(app: &mut MailApp) {
         if let Some(r) = lookup(&reminder, instant) {
             let after = key_of(app, &r);
             if before != after {
+                // The owner may dismiss the still-displayed occurrence after an
+                // edit but before this refresh discovers its replacement.
+                if !app.ui.dismissed_reminders.contains(&after)
+                    && let Some(key) = app.ui.dismissed_reminders.iter_mut().find(|k| **k == before)
+                {
+                    key.clone_from(&after);
+                }
                 // A command can snooze under the new key before this refresh.
                 // Keep its deadline and its request to announce again when due.
                 let already_snoozed = app.reminders.snoozed.contains_key(&after);
