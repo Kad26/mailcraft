@@ -241,10 +241,10 @@ fn refresh(app: &mut MailApp) {
             if before != after {
                 // The owner may dismiss the still-displayed occurrence after an
                 // edit but before this refresh discovers its replacement.
-                if !app.ui.dismissed_reminders.contains(&after)
-                    && let Some(key) = app.ui.dismissed_reminders.iter_mut().find(|k| **k == before)
-                {
-                    key.clone_from(&after);
+                // Undo restores the original occurrence and Redo the replacement.
+                // Keep both keys until the usual history trim below.
+                if app.ui.dismissed_reminders.contains(&before) && !app.ui.dismissed_reminders.contains(&after) {
+                    app.ui.dismissed_reminders.push(after.clone());
                 }
                 // A command can snooze under the new key before this refresh.
                 // Keep its deadline and its request to announce again when due.
@@ -259,6 +259,7 @@ fn refresh(app: &mut MailApp) {
             retained.push(Raised { original, key: after, instant, reminder: r });
         }
     }
+    drop(lookup);
     let dismissed = |r: &Reminder| app.ui.dismissed_reminders.contains(&key_of(app, r)) || app.ui.dismissed_reminders.contains(&old_key(r));
     let due = due_reminders(&app.session, app.session.local_now()).into_iter().filter(|r| !dismissed(r));
     let candidates: Vec<Reminder> = if keep {
@@ -286,6 +287,27 @@ fn refresh(app: &mut MailApp) {
         .filter(|r| !app.reminders.snoozed.contains_key(&key_of(app, r)) && !app.reminders.snoozed.contains_key(&old_key(r)))
         .collect();
     app.reminders.mail = mail_rows(app);
+    // Refresh can add a replacement key even outside a dismissal command.
+    trim_dismissals(app);
+}
+
+fn trim_dismissals(app: &mut MailApp) {
+    let extra = app.ui.dismissed_reminders.len().saturating_sub(REMEMBERED);
+    if extra > 0 {
+        // Keep still-due keys ahead of expired ones, even for an ongoing event that
+        // sorted before all 400 retained reminders when the owner chose Dismiss All.
+        let history: HashSet<_> = app.ui.dismissed_reminders.iter().map(String::as_str).collect();
+        let mut due = HashSet::new();
+        for_each_due_reminder(&app.session, app.session.local_now(), |r| {
+            for k in [key_of(app, &r), old_key(&r)] {
+                if history.contains(k.as_str()) {
+                    due.insert(k);
+                }
+            }
+        });
+        app.ui.dismissed_reminders.sort_by_key(|key| due.contains(key));
+        app.ui.dismissed_reminders.drain(..extra);
+    }
 }
 
 /// What a follow-up reminder is known by in [`State::announced`].
@@ -389,22 +411,6 @@ pub fn dismiss(app: &mut MailApp, one: Option<(u64, &str)>) -> usize {
     // Give refresh every dismissal before trimming the history. Dismiss All may include a
     // full retained list as well as today's reminders that did not fit in it.
     refresh(app);
-    let extra = app.ui.dismissed_reminders.len().saturating_sub(REMEMBERED);
-    if extra > 0 {
-        // Keep still-due keys ahead of expired ones, even for an ongoing event that
-        // sorted before all 400 retained reminders when the owner chose Dismiss All.
-        let history: HashSet<_> = app.ui.dismissed_reminders.iter().map(String::as_str).collect();
-        let mut due = HashSet::new();
-        for_each_due_reminder(&app.session, app.session.local_now(), |r| {
-            for k in [key_of(app, &r), old_key(&r)] {
-                if history.contains(k.as_str()) {
-                    due.insert(k);
-                }
-            }
-        });
-        app.ui.dismissed_reminders.sort_by_key(|key| due.contains(key));
-        app.ui.dismissed_reminders.drain(..extra);
-    }
     if !anything(app) {
         app.reminders.asked_for = false;
     }
