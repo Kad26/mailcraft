@@ -694,26 +694,38 @@ fn dismiss_all_keeps_due_occurrences_beyond_the_first_hundred() {
 
 #[test]
 fn dismiss_before_refresh_follows_a_split_calendar_occurrence() {
-    let mut app = app();
-    app.session.prefs.keep_calendar_reminders = true;
-    only(&mut app, Vec::new());
-    let series = app
-        .execute(
-            "calendar.new",
-            json!({
-                "title":"Weekly","start":"2026-10-14T16:00","end":"2026-10-14T16:30","recurrence":{"freq":"weekly"},"reminder":15
-            }),
-        )
-        .unwrap()["id"]
-        .as_u64()
-        .unwrap();
-    refresh(&mut app);
-    let start = app.reminders.showing[0].start.iso();
-    app.session.clock.now = Some(NOW + 2 * 86_400);
-    let id = app.execute("calendar.edit", json!({"id":series,"occurrence":"2026-10-14","title":"Updated"})).unwrap()["id"].as_u64().unwrap();
-    let result = app.execute("ui.dismissReminder", json!({"event":series,"occurrence":start})).unwrap();
-    assert_eq!(result["dismissed"], 1);
-    assert!(app.reminders.showing.is_empty());
-    assert!(app.reminders.raised.is_empty());
-    assert!(app.ui.dismissed_reminders.contains(&key(&app, id, &start)));
+    for (days, full) in [(0, false), (0, true), (2, true)] {
+        let mut app = app();
+        if full {
+            app.ui.dismissed_reminders = (0..REMEMBERED).map(|id| format!("expired-{id}")).collect();
+        }
+        app.session.prefs.keep_calendar_reminders = true;
+        only(&mut app, Vec::new());
+        let series = app
+            .execute(
+                "calendar.new",
+                json!({
+                    "title":"Weekly","start":"2026-10-14T16:00","end":"2026-10-14T16:30","recurrence":{"freq":"weekly"},"reminder":15
+                }),
+            )
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        refresh(&mut app);
+        let start = app.reminders.showing[0].start.iso();
+        app.session.clock.now = Some(NOW + days * 86_400);
+        let id = app.execute("calendar.edit", json!({"id":series,"occurrence":"2026-10-14","title":"Updated"})).unwrap()["id"].as_u64().unwrap();
+        let result = app.execute("ui.dismissReminder", json!({"event":series,"occurrence":start})).unwrap();
+        assert_eq!(result["dismissed"], 1);
+        assert!(app.reminders.showing.is_empty());
+        assert!(app.reminders.raised.is_empty());
+        assert!(app.ui.dismissed_reminders.contains(&key(&app, id, &start)));
+        assert!(app.ui.dismissed_reminders.contains(&key(&app, series, &start)));
+        assert_eq!(app.ui.dismissed_reminders.len(), if full { REMEMBERED } else { 2 });
+        for command in ["edit.undo", "edit.redo"] {
+            app.execute(command, json!({})).unwrap();
+            refresh(&mut app);
+            assert!(app.reminders.showing.is_empty(), "{command}");
+        }
+    }
 }
