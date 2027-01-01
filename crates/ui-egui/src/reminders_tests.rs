@@ -655,3 +655,32 @@ fn a_new_snooze_before_refresh_supersedes_the_pre_confirmation_deadline() {
     assert!(!app.reminders.snoozed.contains_key(&before));
     assert!(!app.reminders.announced.contains(&after));
 }
+
+#[test]
+fn dismiss_all_keeps_due_occurrences_beyond_the_first_hundred() {
+    let mut app = app();
+    app.session.prefs.keep_calendar_reminders = true;
+    only(&mut app, Vec::new());
+    // Each batch sorts ahead of the preceding one. The final batch is due
+    // but does not fit in the retained list.
+    for batch in 0..5 {
+        let mut event = invitation("still due", "");
+        event.start = mailcraft_time::DateTime::from_timestamp(NOW - batch * 3600, 0);
+        event.end = event.start.add_minutes(30);
+        for _ in 0..100 {
+            app.session.mailbox.add_event(event.clone()).unwrap();
+        }
+        refresh(&mut app);
+    }
+    assert_eq!(dismiss(&mut app, None), 500);
+    // A later dismissal of an expired reminder must not displace a due one.
+    app.ui.dismissed_reminders.push("expired".into());
+    dismiss(&mut app, None);
+    assert_eq!(app.ui.dismissed_reminders.len(), 500);
+    assert!(!app.ui.dismissed_reminders.iter().any(|k| k == "expired"));
+    for hour in 21..=24 {
+        app.session.clock.now = Some(NOW + hour * 3600);
+        refresh(&mut app);
+        assert!(app.reminders.showing.is_empty());
+    }
+}

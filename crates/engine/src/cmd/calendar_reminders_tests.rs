@@ -449,12 +449,12 @@ fn retained_reminders_follow_an_exception_from_a_download() {
     replacement.kind = RemoteEventKind::Exception;
     replacement.title = "New room".into();
     apply_events(&mut s, &download).unwrap();
-    let changed = crate::cmd::view::retained_reminder(&s, &raised, instant).unwrap();
+    let changed = crate::cmd::view::retained_reminders(&s)(&raised, instant).unwrap();
     assert_eq!(changed.title, "New room");
     assert_ne!(changed.event, series);
     assert_eq!(changed.start, raised.start);
     apply_events(&mut s, &october(account, Some(14))).unwrap();
-    assert!(crate::cmd::view::retained_reminder(&s, &raised, instant).is_none());
+    assert!(crate::cmd::view::retained_reminders(&s)(&raised, instant).is_none());
 }
 
 #[test]
