@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use egui::{Align2, Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
 use mailcraft_engine::cmd::calendar_reminders;
-use mailcraft_engine::cmd::view::{Reminder, due_reminders, retained_reminder};
+use mailcraft_engine::cmd::view::{Reminder, due_reminders, for_each_due_reminder, retained_reminders};
 use serde_json::{Value, json};
 
 use crate::theme::{Tokens, regular, semibold};
@@ -27,8 +27,8 @@ use crate::{MailApp, icons, now_ms, rtl};
 
 /// How often what is due is worked out again when nothing else changed (milliseconds).
 const LOOK_EVERY: f64 = 15_000.0;
-/// How many dismissals are remembered; older ones are for events long past.
-const REMEMBERED: usize = 400;
+/// Keep at least one full Dismiss All, including newly due occurrences.
+const REMEMBERED: usize = MAX_RAISED + calendar_reminders::MAX_NAMED;
 /// How many raised calendar reminders the window can keep pending, including snoozed ones.
 const MAX_RAISED: usize = 400;
 /// How high a reminder's card is, and the gap between two.
@@ -204,7 +204,7 @@ pub fn tick(app: &mut MailApp, ctx: &egui::Context) {
         }
     }
     let fresh_mail: Vec<MailRow> = app.reminders.mail.iter().filter(|m| app.reminders.announced.insert(mail_key(m.id, m.at))).cloned().collect();
-    if !(fresh.is_empty() && fresh_mail.is_empty()) && !ctx.input(|i| i.focused) {
+    if !(fresh.is_empty() && fresh_mail.is_empty()) && !crate::out_of_sight::window_in_front(ctx) {
         ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
     }
     // And a desktop alert for each, in front or not ([`crate::alerts`]).
@@ -229,13 +229,14 @@ fn refresh(app: &mut MailApp) {
         app.reminders.raised.clear();
     }
     let mut retained = Vec::new();
+    let mut lookup = retained_reminders(&app.session);
     for Raised { original, key: before, instant, mut reminder } in std::mem::take(&mut app.reminders.raised) {
         // Once followed, a split appointment survives both eviction of the bounded
         // edit link and deletion of the series. Undo removes the appointment itself.
         if app.session.mailbox.event(reminder.event).is_none() {
             reminder.event = original;
         }
-        if let Some(r) = retained_reminder(&app.session, &reminder, instant) {
+        if let Some(r) = lookup(&reminder, instant) {
             let after = key_of(app, &r);
             if before != after {
                 // A command can snooze under the new key before this refresh.
@@ -385,7 +386,15 @@ pub fn dismiss(app: &mut MailApp, one: Option<(u64, &str)>) -> usize {
     if extra > 0 {
         // Keep still-due keys ahead of expired ones, even for an ongoing event that
         // sorted before all 400 retained reminders when the owner chose Dismiss All.
-        let due: HashSet<_> = due_reminders(&app.session, app.session.local_now()).iter().flat_map(|r| [key_of(app, r), old_key(r)]).collect();
+        let history: HashSet<_> = app.ui.dismissed_reminders.iter().map(String::as_str).collect();
+        let mut due = HashSet::new();
+        for_each_due_reminder(&app.session, app.session.local_now(), |r| {
+            for k in [key_of(app, &r), old_key(&r)] {
+                if history.contains(k.as_str()) {
+                    due.insert(k);
+                }
+            }
+        });
         app.ui.dismissed_reminders.sort_by_key(|key| due.contains(key));
         app.ui.dismissed_reminders.drain(..extra);
     }

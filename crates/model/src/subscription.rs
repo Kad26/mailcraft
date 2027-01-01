@@ -105,7 +105,8 @@ impl Subscription {
 
     /// The owner's fallback lead, bounded even when read from an untrusted mailbox file.
     pub fn reminder(&self) -> Option<u32> {
-        self.reminder_minutes.map(|minutes| minutes.min(MAX_REMINDER_MINUTES))
+        // Never infer consent from a lead alone in an incomplete mailbox record.
+        self.reminder_minutes.filter(|_| self.reminder_enabled_at > 0).map(|minutes| minutes.min(MAX_REMINDER_MINUTES))
     }
 
     /// The name of the entry that holds the calendar's address in the system's credential store:

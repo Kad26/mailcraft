@@ -715,8 +715,8 @@ fn subscribed_calendars(app: &mut MailApp, ui: &mut Ui, t: &Tokens) {
             }
         });
         ui.push_id(("subscription-reminders", id), |ui| {
-            let mut enabled = sub.reminder_minutes.is_some();
-            let mut minutes = sub.reminder_minutes.unwrap_or(15);
+            let mut enabled = sub.reminder().is_some();
+            let mut minutes = sub.reminder().unwrap_or(15);
             let mut changed = false;
             ui.horizontal_wrapped(|ui| {
                 changed |= ui.checkbox(&mut enabled, tl!("Show reminders for this calendar")).changed();

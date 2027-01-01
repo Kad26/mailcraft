@@ -420,3 +420,12 @@ fn the_owner_opts_each_subscription_into_reminders_and_can_turn_them_off_again()
     h.run_steps(4);
     assert_eq!((reminder(h.state(), first), reminder(h.state(), second)), (None, Some(15)));
 }
+
+/// A calendar named `12.0` is the one a script means by 12: its removal is asked about too.
+#[test]
+fn a_calendar_named_by_a_decimal_number_is_asked_about_before_it_goes() {
+    let (mut app, _, _) = window(None, false);
+    let id = subscribe(&mut app);
+    assert_eq!(app.run("calendar.unsubscribe", json!({"id": id as f64})).unwrap()["pending"], "confirm");
+    assert!(app.session.mailbox.calendar(id).is_some());
+}

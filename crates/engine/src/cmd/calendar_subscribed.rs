@@ -190,7 +190,7 @@ fn settings(s: &mut Session, v: &Value) -> CmdResult {
     let now = s.now();
     let subscription = subscription_mut(s, id)?;
     if let Some(reminders) = reminders {
-        if reminders.is_some() && subscription.reminder_minutes.is_none() {
+        if reminders.is_some() && subscription.reminder().is_none() {
             subscription.reminder_enabled_at = now;
             // Older cached copies dropped the alarms. Ask for the file itself so a
             // server saying "not modified" does not leave only the fallback indefinitely.
